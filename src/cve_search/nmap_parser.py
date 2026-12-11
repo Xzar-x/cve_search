@@ -82,9 +82,6 @@ def parse_nmap_xml(xml_content: str) -> list[ServiceTarget]:
                     if cpe_el.text and cpe_el.text.strip():
                         raw_cpes.append(cpe_el.text.strip())
 
-            if not service_name and not raw_product and not raw_cpes:
-                continue
-
             script_outputs: list[ScriptOutput] = []
             for script_el in port_el.findall("script"):
                 script_id = (script_el.get("id") or "").strip()
@@ -94,6 +91,12 @@ def parse_nmap_xml(xml_content: str) -> list[ServiceTarget]:
                     script_outputs.append(
                         ScriptOutput(script_id=script_id, output="\n".join(cleaned_lines))
                     )
+
+            if not service_name and not raw_product and not raw_cpes and not script_outputs:
+                continue
+
+            if not service_name and not raw_product and not raw_cpes:
+                service_name = "unknown"
 
             targets.append(
                 ServiceTarget(

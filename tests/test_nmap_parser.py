@@ -80,3 +80,30 @@ def test_parse_nmap_xml_extracts_nse_scripts() -> None:
     scripts = {s.script_id: s.output for s in targets[0].script_outputs}
     assert 'Basic realm="Zentara"' in scripts["http-auth"]
     assert scripts["http-title"] == "401 Authorization Required"
+
+
+def test_parse_nmap_xml_keeps_unknown_port_with_nse_script() -> None:
+    xml = """<nmaprun>
+      <host>
+        <status state="up"/>
+        <address addr="10.129.248.123" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="9001">
+            <state state="open"/>
+            <service/>
+            <script id="banner" output="Custom CTF Service v1"/>
+          </port>
+          <port protocol="tcp" portid="9002">
+            <state state="open"/>
+            <service/>
+            <script id="empty-script" output="   "/>
+          </port>
+        </ports>
+      </host>
+    </nmaprun>"""
+    targets = parse_nmap_xml(xml)
+    assert len(targets) == 1
+    assert targets[0].port == 9001
+    assert targets[0].service_name == "unknown"
+    assert targets[0].script_outputs[0].script_id == "banner"
+    assert targets[0].script_outputs[0].output == "Custom CTF Service v1"
