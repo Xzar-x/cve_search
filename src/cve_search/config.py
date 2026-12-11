@@ -48,7 +48,7 @@ class AppConfig:
         resolved_cache = cache_dir or Path(user_cache_dir(APP_NAME))
         return cls(
             nvd_api_key=os.getenv("NVD_API_KEY") or None,
-            github_token=os.getenv("GITHUB_TOKEN") or None,
+            github_token=os.getenv("CVE_SEARCH_GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN") or None,
             vulners_api_key=os.getenv("VULNERS_API_KEY") or None,
             cache_dir=resolved_cache,
             cache_db_path=resolved_cache / "cache.db",

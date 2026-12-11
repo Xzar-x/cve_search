@@ -55,7 +55,7 @@ python3 -m venv .venv
 | Variable | Effect |
 | :--- | :--- |
 | `NVD_API_KEY` | Increases NVD API rate limit from 4 to 40 requests / 30s |
-| `GITHUB_TOKEN` | Higher GitHub Search API rate limit for PoC lookups |
+| `CVE_SEARCH_GITHUB_TOKEN` | Dedicated GitHub token for PoC lookups without colliding with `gh` CLI (falls back to `GITHUB_TOKEN`) |
 | `VULNERS_API_KEY` | Enables optional Vulners API queries |
 
 ---

@@ -219,3 +219,14 @@ def test_renderer_marks_unverified_version_and_renders_scripts() -> None:
     parsed_json = json.loads(render_json([rep_exact, rep_unver]))
     assert parsed_json[1]["scripts"][0]["id"] == "http-auth"
     assert "Zentara" in parsed_json[1]["scripts"][0]["output"]
+
+
+def test_app_config_prefers_cve_search_github_token(monkeypatch) -> None:
+    from cve_search.config import AppConfig
+
+    monkeypatch.setenv("GITHUB_TOKEN", "gh_fallback")
+    monkeypatch.setenv("CVE_SEARCH_GITHUB_TOKEN", "cve_dedicated")
+    assert AppConfig.from_env().github_token == "cve_dedicated"
+
+    monkeypatch.delenv("CVE_SEARCH_GITHUB_TOKEN")
+    assert AppConfig.from_env().github_token == "gh_fallback"
