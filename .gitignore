@@ -1,0 +1,39 @@
+# Tymczasowe pliki robocze planowania i artefakty
+plans/current-spec.md
+plans/artifacts/
+
+# Środowisko wirtualne Python
+.venv/
+venv/
+ENV/
+env/
+
+# Cache i pliki kompilacji Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+develop-eggs/
+eggs/
+.eggs/
+*.egg-info/
+*.egg
+
+# Testy, lint, typy
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Zmienne środowiskowe i IDE
+.env
+.env.*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
