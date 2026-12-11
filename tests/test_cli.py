@@ -182,3 +182,18 @@ def test_renderer_escapes_rich_markup_in_external_data() -> None:
 
     assert "CVE-2024-9999" in out_buf.getvalue()
     assert "Warning [/yellow]" in err_buf.getvalue()
+
+
+def test_renderer_separates_ports_with_dashed_line() -> None:
+    rep1 = _fake_report(vuln_id="CVE-2026-123158", product="OpenSSH", version="10.6")
+    rep2 = _fake_report(vuln_id="CVE-2019-11043", product="nginx", version="1.24.0")
+    rep2.target.port = 80
+    rep2.target.service_name = "http"
+
+    single_buf = StringIO()
+    render_text([rep1], Console(file=single_buf, force_terminal=False, width=100))
+    assert "┄" not in single_buf.getvalue()
+
+    multi_buf = StringIO()
+    render_text([rep1, rep2], Console(file=multi_buf, force_terminal=False, width=100))
+    assert "┄┄┄" in multi_buf.getvalue()

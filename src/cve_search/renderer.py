@@ -129,8 +129,25 @@ def render_text(
         warn_target.print(f"[yellow]Uwaga:[/yellow] {escape(w)}")
 
 
+_COMPACT_DASHED_BOX = box.Box(
+    "    \n"
+    "    \n"
+    " ── \n"
+    "    \n"
+    " ┄┄ \n"
+    " ┄┄ \n"
+    "    \n"
+    "    \n"
+)
+
+
 def _render_compact(reports: list[PortReport], console: Console) -> None:
-    table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
+    table = Table(
+        box=_COMPACT_DASHED_BOX,
+        show_edge=False,
+        pad_edge=False,
+        border_style="dim",
+    )
     table.add_column("Port", style="cyan", no_wrap=True)
     table.add_column("Usługa / Wersja", style="bold")
     table.add_column("Najlepsze trafienie", style="green", no_wrap=True)
@@ -139,7 +156,9 @@ def _render_compact(reports: list[PortReport], console: Console) -> None:
     table.add_column("Powód / Skrót")
 
     has_any_finding = False
-    for rep in reports:
+    for rep_idx, rep in enumerate(reports):
+        if rep_idx > 0:
+            table.add_section()
         port_str = escape(_format_port(rep))
         svc_str = escape(_format_service(rep))
         if not rep.findings:
