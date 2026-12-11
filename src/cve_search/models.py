@@ -42,6 +42,14 @@ class CpeComponents:
 
 
 @dataclass(slots=True)
+class ScriptOutput:
+    """Nmap NSE script output attached to an open port."""
+
+    script_id: str
+    output: str
+
+
+@dataclass(slots=True)
 class ServiceTarget:
     """Discovered network service or manually queried product/version."""
 
@@ -55,6 +63,7 @@ class ServiceTarget:
     extrainfo: str = ""
     ostype: str = ""
     raw_cpes: list[str] = field(default_factory=list)
+    script_outputs: list[ScriptOutput] = field(default_factory=list)
     canonical_vendor: str = ""
     canonical_product: str = ""
     vendor_aliases: list[tuple[str, str]] = field(default_factory=list)

@@ -1,6 +1,7 @@
 """Tests for CveAggregator deduplication, phase-2 enrichment, and filtering flags."""
 
 from unittest.mock import AsyncMock
+import asyncio
 
 from cve_search.config import AppConfig
 from cve_search.models import (
@@ -238,3 +239,36 @@ async def test_aggregator_phase2_drops_newly_mismatched_candidate(test_config: A
     )
     rep = await agg.analyze_target(target, ScanOptions(offline=True))
     assert rep.findings == []
+
+
+async def test_phase2_github_poc_concurrent_when_token_set(test_config: AppConfig) -> None:
+    in_flight = 0
+    max_in_flight = 0
+
+    async def _slow_poc(cve_id: str, offline: bool = False):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.02)
+        in_flight -= 1
+        return [PoCRepo(full_name=f"user/{cve_id}", url=f"https://github.com/user/{cve_id}", stars=10)], None
+
+    gh_mock = AsyncMock()
+    gh_mock.token = "ghp_test_token"
+    gh_mock.search_poc = _slow_poc
+
+    edb_mock = AsyncMock()
+    edb_mock.search_by_cve = AsyncMock(return_value=[])
+
+    agg = CveAggregator(
+        config=test_config,
+        searchsploit=edb_mock,
+        github_poc=gh_mock,
+    )
+    cands = [VulnCandidate(vuln_id=f"CVE-2024-000{i}") for i in range(5)]
+    warnings: list[str] = []
+    await agg._enrich_phase2(cands, ScanOptions(offline=False, github_top=5, searchsploit_cve_top=0), warnings)
+
+    assert max_in_flight > 1
+    assert max_in_flight <= 3
+    assert all(c.poc_repos for c in cands)

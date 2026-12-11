@@ -79,6 +79,15 @@ def test_build_nmap_command_allows_overriding_defaults() -> None:
     assert "--min-rate=2000" in cmd_extra_override
 
 
+def test_build_nmap_command_scripts_flag() -> None:
+    cmd = build_nmap_command("10.10.10.10", scripts=True)
+    assert "--script=http-title,http-auth,http-headers,ssh-auth-methods" in cmd
+
+    cmd_override = build_nmap_command("10.10.10.10", extra_args="--script=http-enum", scripts=True)
+    assert cmd_override.count("--script=http-enum") == 1
+    assert not any("http-auth" in arg for arg in cmd_override)
+
+
 @pytest.mark.parametrize("bad_extra", ["-oN out.txt", "-oA scan", "-oG grep.txt", "-oX file.xml"])
 def test_build_nmap_command_rejects_output_override(bad_extra: str) -> None:
     with pytest.raises(NmapExecutionError):

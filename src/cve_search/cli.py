@@ -78,6 +78,11 @@ def scan_cmd(
         "--nmap-args",
         help="Dodatkowe bezpieczne argumenty Nmap (np. '-Pn --min-rate 1000')",
     ),
+    scripts: bool = typer.Option(
+        False,
+        "--scripts",
+        help="Uruchom lekkie skrypty NSE (http-title, http-auth, http-headers, ssh-auth-methods)",
+    ),
     nmap_timeout: int = typer.Option(300, "--nmap-timeout", min=1, help="Timeout wykonania Nmap w sekundach"),
     top_n: int = typer.Option(1, "-n", "--top", min=1, help="Liczba najlepszych trafień na port"),
     min_cvss: float | None = typer.Option(None, "--min-cvss", help="Minimalny wynik CVSS"),
@@ -112,6 +117,7 @@ def scan_cmd(
                     timing=timing,
                     extra_args=nmap_args,
                     timeout=nmap_timeout,
+                    scripts=scripts,
                 )
             )
         targets = parse_nmap_xml(xml_content)

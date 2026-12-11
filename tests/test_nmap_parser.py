@@ -58,3 +58,25 @@ def test_parse_nmap_xml_fallback_hostname_and_empty_service() -> None:
 def test_parse_nmap_xml_invalid_raises(bad_xml: str) -> None:
     with pytest.raises(NmapParseError):
         parse_nmap_xml(bad_xml)
+
+
+def test_parse_nmap_xml_extracts_nse_scripts() -> None:
+    xml = """<nmaprun>
+      <host>
+        <status state="up"/>
+        <address addr="10.129.248.123" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="80">
+            <state state="open"/>
+            <service name="http" product="nginx" version="1.24.0"/>
+            <script id="http-auth" output="&#xa;  HTTP/1.1 401 Unauthorized&#xa;  Basic realm=&quot;Zentara&quot;&#xa;"/>
+            <script id="http-title" output="401 Authorization Required"/>
+          </port>
+        </ports>
+      </host>
+    </nmaprun>"""
+    targets = parse_nmap_xml(xml)
+    assert len(targets) == 1
+    scripts = {s.script_id: s.output for s in targets[0].script_outputs}
+    assert 'Basic realm="Zentara"' in scripts["http-auth"]
+    assert scripts["http-title"] == "401 Authorization Required"

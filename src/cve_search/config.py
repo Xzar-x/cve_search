@@ -25,6 +25,7 @@ DEFAULT_SEARCHSPLOIT_TIMEOUT = 15
 DEFAULT_NMAP_PORTS = "-"
 DEFAULT_NMAP_TIMING = 4
 DEFAULT_NMAP_MIN_RATE = 5000
+DEFAULT_NMAP_SCRIPTS = "http-title,http-auth,http-headers,ssh-auth-methods"
 
 
 @dataclass(slots=True)

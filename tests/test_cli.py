@@ -10,8 +10,8 @@ from rich.console import Console
 from typer.testing import CliRunner
 
 from cve_search.cli import app, main
-from cve_search.models import PoCRepo, PortReport, ScoredFinding, ServiceTarget, VersionMatchStatus, VulnCandidate
-from cve_search.renderer import render_text
+from cve_search.models import PoCRepo, PortReport, ScoredFinding, ScriptOutput, ServiceTarget, VersionMatchStatus, VulnCandidate
+from cve_search.renderer import render_json, render_text
 
 runner = CliRunner()
 
@@ -197,3 +197,25 @@ def test_renderer_separates_ports_with_dashed_line() -> None:
     multi_buf = StringIO()
     render_text([rep1, rep2], Console(file=multi_buf, force_terminal=False, width=100))
     assert "┄┄┄" in multi_buf.getvalue()
+
+
+def test_renderer_marks_unverified_version_and_renders_scripts() -> None:
+    rep_exact = _fake_report(vuln_id="CVE-2026-123158", product="OpenSSH", version="10.6")
+    rep_unver = _fake_report(vuln_id="CVE-2019-11043", product="nginx", version="1.24.0")
+    rep_unver.target.port = 80
+    rep_unver.target.service_name = "http"
+    rep_unver.target.script_outputs = [
+        ScriptOutput(script_id="http-auth", output='HTTP/1.1 401 Unauthorized\nBasic realm="Zentara"'),
+    ]
+    rep_unver.findings[0].candidate.version_match = VersionMatchStatus.UNVERIFIED
+
+    buf = StringIO()
+    render_text([rep_exact, rep_unver], Console(file=buf, force_terminal=False, width=140))
+    rendered = buf.getvalue()
+    assert "[?ver]" in rendered
+    assert "Podpowiedzi NSE" in rendered
+    assert 'Basic realm="Zentara"' in rendered
+
+    parsed_json = json.loads(render_json([rep_exact, rep_unver]))
+    assert parsed_json[1]["scripts"][0]["id"] == "http-auth"
+    assert "Zentara" in parsed_json[1]["scripts"][0]["output"]

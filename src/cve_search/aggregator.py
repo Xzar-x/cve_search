@@ -221,12 +221,34 @@ class CveAggregator:
 
         if not options.offline and options.github_top > 0:
             gh_targets = cve_candidates[: options.github_top]
-            for cand in gh_targets:
-                pocs, warn = await self.github_poc.search_poc(cand.vuln_id, offline=False)
-                if warn:
-                    warnings.append(warn)
-                if pocs:
-                    _merge_pocs(cand, pocs)
+            if self.github_poc.token:
+                sem = asyncio.Semaphore(3)
+
+                async def _fetch_poc(cand: VulnCandidate) -> tuple[VulnCandidate, list[PoCRepo], str | None]:
+                    async with sem:
+                        pocs, warn = await self.github_poc.search_poc(cand.vuln_id, offline=False)
+                        return cand, pocs, warn
+
+                gh_results = await asyncio.gather(
+                    *(_fetch_poc(cand) for cand in gh_targets),
+                    return_exceptions=True,
+                )
+                for res in gh_results:
+                    if isinstance(res, Exception):
+                        warnings.append(f"GitHub PoC błąd: {res}")
+                        continue
+                    cand, pocs, warn = res
+                    if warn:
+                        warnings.append(warn)
+                    if pocs:
+                        _merge_pocs(cand, pocs)
+            else:
+                for cand in gh_targets:
+                    pocs, warn = await self.github_poc.search_poc(cand.vuln_id, offline=False)
+                    if warn:
+                        warnings.append(warn)
+                    if pocs:
+                        _merge_pocs(cand, pocs)
 
     @staticmethod
     def _filter_and_slice(

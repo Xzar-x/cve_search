@@ -2,7 +2,7 @@
 
 import xml.etree.ElementTree as ET
 
-from cve_search.models import ServiceTarget
+from cve_search.models import ScriptOutput, ServiceTarget
 
 _OPEN_STATES = {"open", "open|filtered"}
 
@@ -85,6 +85,16 @@ def parse_nmap_xml(xml_content: str) -> list[ServiceTarget]:
             if not service_name and not raw_product and not raw_cpes:
                 continue
 
+            script_outputs: list[ScriptOutput] = []
+            for script_el in port_el.findall("script"):
+                script_id = (script_el.get("id") or "").strip()
+                raw_output = (script_el.get("output") or "").strip()
+                cleaned_lines = [line.strip() for line in raw_output.splitlines() if line.strip()]
+                if script_id and cleaned_lines:
+                    script_outputs.append(
+                        ScriptOutput(script_id=script_id, output="\n".join(cleaned_lines))
+                    )
+
             targets.append(
                 ServiceTarget(
                     host=host_addr,
@@ -97,6 +107,7 @@ def parse_nmap_xml(xml_content: str) -> list[ServiceTarget]:
                     extrainfo=extrainfo,
                     ostype=ostype,
                     raw_cpes=raw_cpes,
+                    script_outputs=script_outputs,
                 )
             )
 

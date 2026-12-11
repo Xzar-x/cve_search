@@ -9,7 +9,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from cve_search.models import PortReport, ScoredFinding
+from cve_search.models import PortReport, ScoredFinding, VersionMatchStatus
 
 
 def _format_port(report: PortReport) -> str:
@@ -35,9 +35,15 @@ def _format_cvss(finding: ScoredFinding) -> str:
 
 
 def _format_signals(finding: ScoredFinding) -> str:
-    if not finding.tags:
-        return f"[{escape(finding.candidate.version_match.value)}]"
-    return " ".join(f"[{escape(tag)}]" for tag in finding.tags)
+    parts = [f"[{escape(tag)}]" for tag in finding.tags]
+    status = finding.candidate.version_match
+    if status == VersionMatchStatus.UNVERIFIED:
+        parts.append(f"[yellow]{escape('[?ver]')}[/yellow]")
+    elif status == VersionMatchStatus.MINOR_ONLY:
+        parts.append(f"[dim]{escape('[~ver]')}[/dim]")
+    if not parts:
+        return f"[{escape(status.value)}]"
+    return " ".join(parts)
 
 
 def render_json(reports: list[PortReport]) -> str:
@@ -58,6 +64,10 @@ def render_json(reports: list[PortReport]) -> str:
                 "total_candidates_evaluated": rep.total_candidates_evaluated,
                 "filtered_out_reason": rep.filtered_out_reason,
                 "warnings": rep.warnings,
+                "scripts": [
+                    {"id": s.script_id, "output": s.output}
+                    for s in t.script_outputs
+                ],
                 "findings": [
                     {
                         "vuln_id": f.candidate.vuln_id,
@@ -119,6 +129,8 @@ def render_text(
     else:
         _render_compact(reports, console)
 
+    _render_scripts_summary(reports, console, verbose=verbose)
+
     warn_target = err_console or console
     all_warnings: list[str] = []
     for rep in reports:
@@ -127,6 +139,40 @@ def render_text(
                 all_warnings.append(w)
     for w in all_warnings:
         warn_target.print(f"[yellow]Uwaga:[/yellow] {escape(w)}")
+
+
+def _render_scripts_summary(
+    reports: list[PortReport],
+    console: Console,
+    verbose: bool = False,
+) -> None:
+    """Render NSE <script> hints (e.g. WWW-Authenticate, http-title) under findings."""
+    with_scripts = [rep for rep in reports if rep.target.script_outputs]
+    if not with_scripts:
+        return
+
+    console.print()
+    console.print("[bold cyan]Podpowiedzi NSE (skrypty Nmap):[/bold cyan]")
+    for rep in with_scripts:
+        port_label = escape(f"{_format_port(rep)} — {_format_service(rep)}")
+        console.print(f"  [cyan]{port_label}[/cyan]")
+        for script in rep.target.script_outputs:
+            lines = [ln.strip() for ln in script.output.splitlines() if ln.strip()]
+            if not lines:
+                continue
+            tag = escape(f"[{script.script_id}]")
+            if verbose or len(lines) == 1:
+                if len(lines) == 1:
+                    console.print(f"    [magenta]{tag}[/magenta] {escape(lines[0])}")
+                else:
+                    console.print(f"    [magenta]{tag}[/magenta]")
+                    for line in lines:
+                        console.print(f"      {escape(line)}")
+            else:
+                preview = " | ".join(lines[:4])
+                if len(lines) > 4:
+                    preview = f"{preview} (+{len(lines) - 4} więcej; użyj -v)"
+                console.print(f"    [magenta]{tag}[/magenta] {escape(preview)}")
 
 
 _COMPACT_DASHED_BOX = box.Box(

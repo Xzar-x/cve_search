@@ -78,6 +78,9 @@ cve-search scan 10.129.248.123
 cve-search scan 10.129.248.123 -p 22,80 -T 5
 cve-search scan 10.129.248.123 -p 22,80 --nmap-args "-Pn --min-rate 1000"
 
+# Include lightweight NSE scripts (http-title, http-auth, http-headers, ssh-auth-methods)
+cve-search scan 10.129.248.123 -p 22,80 --scripts
+
 # Show top 3 findings per port with links, score breakdown, and searchsploit -m commands
 cve-search scan 10.129.248.123 -p 22,80 -n 3 -v
 ```
@@ -134,6 +137,7 @@ cve-search cache clear
 | `-p, --ports TEXT` | Nmap port specification (default: `-p-`) |
 | `-T, --timing INT` | Nmap timing template `0..5` (default: `4`) |
 | `--nmap-args TEXT` | Extra safe Nmap flags (overrides default `--min-rate`, `-T`, `-p-` if specified) |
+| `--scripts` | Run lightweight NSE scripts (`http-title,http-auth,http-headers,ssh-auth-methods`) |
 | `--nmap-timeout INT` | Nmap subprocess timeout in seconds (default: `300`) |
 | `--min-cvss FLOAT` | Minimum CVSS base score filter |
 | `--only-exploits` | Only return findings with a known public exploit or PoC |

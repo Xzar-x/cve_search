@@ -8,6 +8,7 @@ import shutil
 from cve_search.config import (
     DEFAULT_NMAP_MIN_RATE,
     DEFAULT_NMAP_PORTS,
+    DEFAULT_NMAP_SCRIPTS,
     DEFAULT_NMAP_TIMING,
 )
 
@@ -95,11 +96,19 @@ def _has_rate_flag(tokens: list[str]) -> bool:
     )
 
 
+def _has_script_flag(tokens: list[str]) -> bool:
+    return any(
+        t == "-sC" or t == "--script" or t.startswith("--script=")
+        for t in tokens
+    )
+
+
 def build_nmap_command(
     target: str,
     ports: str | None = None,
     timing: int | None = None,
     extra_args: str | None = None,
+    scripts: bool = False,
 ) -> list[str]:
     """Build a safe Nmap argument vector enforcing -sV and XML stdout output."""
     validated_target = validate_target(target)
@@ -129,6 +138,9 @@ def build_nmap_command(
     if DEFAULT_NMAP_MIN_RATE is not None and not _has_rate_flag(extra_tokens):
         cmd.extend(["--min-rate", str(DEFAULT_NMAP_MIN_RATE)])
 
+    if scripts and not _has_script_flag(extra_tokens):
+        cmd.append(f"--script={DEFAULT_NMAP_SCRIPTS}")
+
     if extra_tokens:
         cmd.extend(extra_tokens)
 
@@ -142,6 +154,7 @@ async def run_nmap_scan(
     timing: int | None = None,
     extra_args: str | None = None,
     timeout: int = 300,
+    scripts: bool = False,
 ) -> str:
     """Execute Nmap as a subprocess (without shell=True) and return raw XML stdout."""
     if shutil.which("nmap") is None:
@@ -152,6 +165,7 @@ async def run_nmap_scan(
         ports=ports,
         timing=timing,
         extra_args=extra_args,
+        scripts=scripts,
     )
 
     proc = await asyncio.create_subprocess_exec(
