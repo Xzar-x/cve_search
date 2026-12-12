@@ -1,6 +1,7 @@
 """Rich terminal and JSON output renderers."""
 
 import json
+import re
 from typing import Any
 
 from rich import box
@@ -10,6 +11,24 @@ from rich.panel import Panel
 from rich.table import Table
 
 from cve_search.models import PortReport, ScoredFinding, VersionMatchStatus
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[@-Z\\-_]"
+)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _strip_ansi(text: str) -> str:
+    """Remove ANSI CSI/OSC/ESC sequences and stray control characters (preserving \\n and \\t)."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    return _CONTROL_CHAR_RE.sub("", cleaned)
+
+
+def _safe_text(text: str) -> str:
+    """Strip ANSI escape sequences and escape Rich markup tags."""
+    return escape(_strip_ansi(text))
 
 
 def _format_port(report: PortReport) -> str:
@@ -34,15 +53,17 @@ def _format_cvss(finding: ScoredFinding) -> str:
     return f"{c.cvss_score:.1f}{sev}"
 
 
-def _format_signals(finding: ScoredFinding) -> str:
-    parts = [f"[{escape(tag)}]" for tag in finding.tags]
+def _format_signals(finding: ScoredFinding, distro_backport: str = "") -> str:
+    parts = [_safe_text(f"[{tag}]") for tag in finding.tags]
     status = finding.candidate.version_match
     if status == VersionMatchStatus.UNVERIFIED:
         parts.append(f"[yellow]{escape('[?ver]')}[/yellow]")
     elif status == VersionMatchStatus.MINOR_ONLY:
         parts.append(f"[dim]{escape('[~ver]')}[/dim]")
     if not parts:
-        return f"[{escape(status.value)}]"
+        parts.append(_safe_text(f"[{status.value}]"))
+    if distro_backport and not any(t.lower() == "backport?" for t in finding.tags):
+        parts.append(f"[yellow]{escape('[backport?]')}[/yellow]")
     return " ".join(parts)
 
 
@@ -61,6 +82,7 @@ def render_json(reports: list[PortReport]) -> str:
                 "canonical_vendor": t.canonical_vendor,
                 "canonical_product": t.canonical_product,
                 "version": t.clean_version or t.raw_version,
+                "distro_backport": getattr(t, "distro_backport", ""),
                 "total_candidates_evaluated": rep.total_candidates_evaluated,
                 "filtered_out_reason": rep.filtered_out_reason,
                 "warnings": rep.warnings,
@@ -138,7 +160,7 @@ def render_text(
             if w not in all_warnings:
                 all_warnings.append(w)
     for w in all_warnings:
-        warn_target.print(f"[yellow]Uwaga:[/yellow] {escape(w)}")
+        warn_target.print(f"[yellow]Uwaga:[/yellow] {_safe_text(w)}")
 
 
 def _render_scripts_summary(
@@ -154,25 +176,26 @@ def _render_scripts_summary(
     console.print()
     console.print("[bold cyan]Podpowiedzi NSE (skrypty Nmap):[/bold cyan]")
     for rep in with_scripts:
-        port_label = escape(f"{_format_port(rep)} — {_format_service(rep)}")
+        port_label = _safe_text(f"{_format_port(rep)} — {_format_service(rep)}")
         console.print(f"  [cyan]{port_label}[/cyan]")
         for script in rep.target.script_outputs:
-            lines = [ln.strip() for ln in script.output.splitlines() if ln.strip()]
+            cleaned_output = _strip_ansi(script.output)
+            lines = [ln.strip() for ln in cleaned_output.splitlines() if ln.strip()]
             if not lines:
                 continue
-            tag = escape(f"[{script.script_id}]")
+            tag = _safe_text(f"[{script.script_id}]")
             if verbose or len(lines) == 1:
                 if len(lines) == 1:
-                    console.print(f"    [magenta]{tag}[/magenta] {escape(lines[0])}")
+                    console.print(f"    [magenta]{tag}[/magenta] {_safe_text(lines[0])}")
                 else:
                     console.print(f"    [magenta]{tag}[/magenta]")
                     for line in lines:
-                        console.print(f"      {escape(line)}")
+                        console.print(f"      {_safe_text(line)}")
             else:
                 preview = " | ".join(lines[:4])
                 if len(lines) > 4:
                     preview = f"{preview} (+{len(lines) - 4} więcej; użyj -v)"
-                console.print(f"    [magenta]{tag}[/magenta] {escape(preview)}")
+                console.print(f"    [magenta]{tag}[/magenta] {_safe_text(preview)}")
 
 
 _COMPACT_DASHED_BOX = box.Box(
@@ -205,10 +228,11 @@ def _render_compact(reports: list[PortReport], console: Console) -> None:
     for rep_idx, rep in enumerate(reports):
         if rep_idx > 0:
             table.add_section()
-        port_str = escape(_format_port(rep))
-        svc_str = escape(_format_service(rep))
+        port_str = _safe_text(_format_port(rep))
+        svc_str = _safe_text(_format_service(rep))
+        distro = getattr(rep.target, "distro_backport", "")
         if not rep.findings:
-            reason_text = escape(rep.filtered_out_reason or "brak pasujących CVE")
+            reason_text = _safe_text(rep.filtered_out_reason or "brak pasujących CVE")
             table.add_row(
                 port_str,
                 svc_str,
@@ -224,10 +248,10 @@ def _render_compact(reports: list[PortReport], console: Console) -> None:
             table.add_row(
                 port_str if idx == 0 else "",
                 svc_str if idx == 0 else "↳",
-                escape(finding.candidate.vuln_id),
-                escape(_format_cvss(finding)),
-                _format_signals(finding),
-                escape(finding.short_reason),
+                _safe_text(finding.candidate.vuln_id),
+                _safe_text(_format_cvss(finding)),
+                _format_signals(finding, distro_backport=distro),
+                _safe_text(finding.short_reason),
             )
 
     console.print(table)
@@ -239,59 +263,78 @@ def _render_compact(reports: list[PortReport], console: Console) -> None:
 
 def _render_verbose(reports: list[PortReport], console: Console) -> None:
     for rep in reports:
-        header = escape(f"{_format_port(rep)} — {_format_service(rep)} (host: {rep.target.host})")
+        header = _safe_text(f"{_format_port(rep)} — {_format_service(rep)} (host: {rep.target.host})")
+        distro = getattr(rep.target, "distro_backport", "")
         if not rep.findings:
-            msg = escape(rep.filtered_out_reason or "Brak pasujących podatności.")
-            console.print(Panel(f"[dim]{msg}[/dim]", title=header, border_style="dim"))
+            msg = _safe_text(rep.filtered_out_reason or "Brak pasujących podatności.")
+            body = f"[dim]{msg}[/dim]"
+            if distro:
+                body = (
+                    f"[yellow]Uwaga: wykryto dystrybucję {_safe_text(distro)} — "
+                    f"wersja upstream może mieć backportowane łatki.[/yellow]\n{body}"
+                )
+            console.print(Panel(body, title=header, border_style="dim"))
             continue
 
         lines: list[str] = []
+        if distro:
+            lines.append(
+                f"[yellow]Uwaga: wykryto dystrybucję {_safe_text(distro)} — "
+                f"wersja upstream może mieć backportowane łatki.[/yellow]"
+            )
+            lines.append("")
+
         for idx, finding in enumerate(rep.findings, start=1):
             c = finding.candidate
-            tags_str = " ".join(f"[{escape(t)}]" for t in finding.tags)
+            tags_str = " ".join(_safe_text(f"[{t}]") for t in finding.tags)
+            version_badge = _safe_text(f"[{c.version_match.value.upper()}]")
             lines.append(
-                f"[bold green]#{idx} {escape(c.vuln_id)}[/bold green] | "
-                f"CVSS: [bold]{escape(_format_cvss(finding))}[/bold] | "
-                f"Wersja: [{escape(c.version_match.value.upper())}] | "
+                f"[bold green]#{idx} {_safe_text(c.vuln_id)}[/bold green] | "
+                f"CVSS: [bold]{_safe_text(_format_cvss(finding))}[/bold] | "
+                f"Wersja: {version_badge} | "
                 f"Score: [cyan]{finding.score:.1f}[/cyan]"
             )
             if tags_str:
                 lines.append(f"  Tagi: [magenta]{tags_str}[/magenta]")
             if c.version_match_detail:
-                lines.append(f"  Dopasowanie: {escape(c.version_match_detail)}")
+                lines.append(f"  Dopasowanie: {_safe_text(c.version_match_detail)}")
 
-            desc = (c.description or c.title or "").strip()
+            desc = _strip_ansi((c.description or c.title or "")).strip()
             if desc:
                 short_desc = desc if len(desc) <= 300 else desc[:297].rstrip() + "..."
                 lines.append(f"  Opis: {escape(short_desc)}")
 
             if finding.score_breakdown:
-                lines.append(f"  Punktacja: {escape(', '.join(finding.score_breakdown))}")
+                lines.append(f"  Punktacja: {_safe_text(', '.join(finding.score_breakdown))}")
 
             edb_exploits = [e for e in c.exploits if e.source == "exploit-db" and e.exploit_id]
             for exp in edb_exploits:
                 verified_str = " (verified)" if exp.verified else ""
                 lines.append(
-                    f"  Exploit-DB: [bold yellow]searchsploit -m {escape(exp.exploit_id)}[/bold yellow] "
-                    f"— {escape(exp.title)}{verified_str}"
+                    f"  Exploit-DB: [bold yellow]searchsploit -m {_safe_text(exp.exploit_id)}[/bold yellow] "
+                    f"— {_safe_text(exp.title)}{verified_str}"
                 )
 
             other_exploits = [e for e in c.exploits if e.source != "exploit-db"]
             for exp in other_exploits:
                 lines.append(
-                    f"  Exploit ({escape(exp.source)}): {escape(exp.title)} {escape(exp.url)}".strip()
+                    f"  Exploit ({_safe_text(exp.source)}): {_safe_text(exp.title)} {_safe_text(exp.url)}".strip()
                 )
 
-            for poc in c.poc_repos[:3]:
-                desc_part = f" — {escape(poc.description)}" if poc.description else ""
+            if c.poc_repos:
+                for poc in c.poc_repos[:3]:
+                    desc_part = f" — {_safe_text(poc.description)}" if poc.description else ""
+                    lines.append(
+                        f"  GitHub PoC: {_safe_text(poc.full_name)} (★{poc.stars}) -> {_safe_text(poc.url)}{desc_part}"
+                    )
                 lines.append(
-                    f"  GitHub PoC: {escape(poc.full_name)} (★{poc.stars}) -> {escape(poc.url)}{desc_part}"
+                    "  [yellow]Uwaga: przejrzyj kod PoC przed uruchomieniem (ryzyko fałszywych PoC / malware).[/yellow]"
                 )
 
             if c.references:
                 lines.append("  Referencje:")
                 for ref_url in c.references[:3]:
-                    lines.append(f"    - {escape(ref_url)}")
+                    lines.append(f"    - {_safe_text(ref_url)}")
             lines.append("")
 
         console.print(Panel("\n".join(lines).rstrip(), title=header, border_style="cyan"))

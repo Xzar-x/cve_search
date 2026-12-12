@@ -1,10 +1,13 @@
 """Typer CLI application, smart dispatch, and command handlers."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 import sys
+from typing import TypeVar
 
 from rich.console import Console
+from rich.markup import escape
 import typer
 
 from cve_search import __version__
@@ -27,6 +30,47 @@ cache_app = typer.Typer(help="Podgląd i czyszczenie lokalnego cache SQLite.")
 app.add_typer(cache_app, name="cache")
 
 _KNOWN_COMMANDS = {"scan", "parse", "lookup", "cache"}
+_T = TypeVar("_T")
+
+
+def _build_scan_options(
+    top_n: int = 1,
+    min_cvss: float | None = None,
+    only_exploits: bool = False,
+    include_dos: bool = False,
+    offline: bool = False,
+    no_cache: bool = False,
+    verbose: bool = False,
+    json_output: bool = False,
+    github_top: int = 3,
+) -> ScanOptions:
+    return ScanOptions(
+        top_n=top_n,
+        min_cvss=min_cvss,
+        only_exploits=only_exploits,
+        include_dos=include_dos,
+        offline=offline,
+        no_cache=no_cache,
+        verbose=verbose,
+        output_format=OutputFormat.JSON if json_output else OutputFormat.TEXT,
+        github_top=github_top,
+    )
+
+
+def _run_with_aggregator(
+    aggregator: CveAggregator,
+    operation: Callable[[CveAggregator], Awaitable[_T]],
+) -> _T:
+    """Execute an async aggregator operation and close shared HTTP clients on exit."""
+
+    async def _runner() -> _T:
+        try:
+            return await operation(aggregator)
+        finally:
+            if hasattr(aggregator, "aclose"):
+                await aggregator.aclose()
+
+    return asyncio.run(_runner())
 
 
 def _build_runtime(
@@ -76,7 +120,7 @@ def scan_cmd(
     nmap_args: str | None = typer.Option(
         None,
         "--nmap-args",
-        help="Dodatkowe bezpieczne argumenty Nmap (np. '-Pn --min-rate 1000')",
+        help="Dodatkowe bezpieczne argumenty Nmap (allowlista, np. '--min-rate 1000 --open')",
     ),
     scripts: bool = typer.Option(
         False,
@@ -94,9 +138,9 @@ def scan_cmd(
     json_output: bool = typer.Option(False, "--json", help="Czysty wynik JSON na stdout"),
     github_top: int = typer.Option(3, "--github-top", min=0, help="Maks. kandydatów na port sprawdzanych na GitHubie"),
 ) -> None:
-    """Uruchom skan Nmap (domyślnie -sV -p- --min-rate 5000 -T4) i wyszukaj najlepsze podatności CTF."""
+    """Uruchom skan Nmap (domyślnie -sV -Pn -p- --min-rate 1500 -T4) i wyszukaj najlepsze podatności CTF."""
     err_console = Console(stderr=True)
-    options = ScanOptions(
+    options = _build_scan_options(
         top_n=top_n,
         min_cvss=min_cvss,
         only_exploits=only_exploits,
@@ -104,12 +148,12 @@ def scan_cmd(
         offline=offline,
         no_cache=no_cache,
         verbose=verbose,
-        output_format=OutputFormat.JSON if json_output else OutputFormat.TEXT,
+        json_output=json_output,
         github_top=github_top,
     )
 
     try:
-        with err_console.status(f"[cyan]Skanowanie celu {target} przez Nmap...[/cyan]"):
+        with err_console.status(f"[cyan]Skanowanie celu {escape(target)} przez Nmap...[/cyan]"):
             xml_content = asyncio.run(
                 run_nmap_scan(
                     target=target,
@@ -122,12 +166,14 @@ def scan_cmd(
             )
         targets = parse_nmap_xml(xml_content)
     except (NmapExecutionError, NmapParseError) as exc:
-        err_console.print(f"[bold red]Błąd Nmap:[/bold red] {exc}")
+        err_console.print(f"[bold red]Błąd Nmap:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
     _, _, aggregator = _build_runtime(options)
     with err_console.status(f"[cyan]Analiza {len(targets)} usług...[/cyan]"):
-        reports = asyncio.run(aggregator.analyze_targets(targets, options))
+        reports = _run_with_aggregator(
+            aggregator, lambda agg: agg.analyze_targets(targets, options)
+        )
     _emit_reports(reports, options)
 
 
@@ -146,7 +192,7 @@ def parse_cmd(
 ) -> None:
     """Przetwórz istniejący plik XML z Nmap lub strumień stdin ('-')."""
     err_console = Console(stderr=True)
-    options = ScanOptions(
+    options = _build_scan_options(
         top_n=top_n,
         min_cvss=min_cvss,
         only_exploits=only_exploits,
@@ -154,7 +200,7 @@ def parse_cmd(
         offline=offline,
         no_cache=no_cache,
         verbose=verbose,
-        output_format=OutputFormat.JSON if json_output else OutputFormat.TEXT,
+        json_output=json_output,
         github_top=github_top,
     )
 
@@ -163,19 +209,21 @@ def parse_cmd(
     else:
         xml_path = Path(source)
         if not xml_path.is_file():
-            err_console.print(f"[bold red]Błąd:[/bold red] Nie znaleziono pliku '{source}'.")
+            err_console.print(f"[bold red]Błąd:[/bold red] Nie znaleziono pliku '{escape(source)}'.")
             raise typer.Exit(code=1)
         xml_content = xml_path.read_text(encoding="utf-8", errors="replace")
 
     try:
         targets = parse_nmap_xml(xml_content)
     except NmapParseError as exc:
-        err_console.print(f"[bold red]Błąd parsowania XML:[/bold red] {exc}")
+        err_console.print(f"[bold red]Błąd parsowania XML:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
     _, _, aggregator = _build_runtime(options)
     with err_console.status(f"[cyan]Analiza {len(targets)} usług...[/cyan]"):
-        reports = asyncio.run(aggregator.analyze_targets(targets, options))
+        reports = _run_with_aggregator(
+            aggregator, lambda agg: agg.analyze_targets(targets, options)
+        )
     _emit_reports(reports, options)
 
 
@@ -200,7 +248,7 @@ def lookup_cmd(
         err_console.print("[bold red]Błąd:[/bold red] Podaj zapytanie (query) lub flagę --product.")
         raise typer.Exit(code=2)
 
-    options = ScanOptions(
+    options = _build_scan_options(
         top_n=top_n,
         min_cvss=min_cvss,
         only_exploits=only_exploits,
@@ -208,21 +256,25 @@ def lookup_cmd(
         offline=offline,
         no_cache=no_cache,
         verbose=verbose,
-        output_format=OutputFormat.JSON if json_output else OutputFormat.TEXT,
+        json_output=json_output,
         github_top=github_top,
     )
     _, _, aggregator = _build_runtime(options)
 
     cve_match = is_cve_id(query) if (query and not product) else None
     if cve_match:
-        with err_console.status(f"[cyan]Pobieranie szczegółów {cve_match}...[/cyan]"):
-            report = asyncio.run(aggregator.lookup_cve_id(cve_match, options))
+        with err_console.status(f"[cyan]Pobieranie szczegółów {escape(cve_match)}...[/cyan]"):
+            report = _run_with_aggregator(
+                aggregator, lambda agg: agg.lookup_cve_id(cve_match, options)
+            )
         _emit_reports([report], options)
         return
 
     target = parse_lookup_query(query=query, product=product, version=version)
-    with err_console.status(f"[cyan]Wyszukiwanie dla {target.display_service}...[/cyan]"):
-        report = asyncio.run(aggregator.analyze_target(target, options))
+    with err_console.status(f"[cyan]Wyszukiwanie dla {escape(target.display_service)}...[/cyan]"):
+        report = _run_with_aggregator(
+            aggregator, lambda agg: agg.analyze_target(target, options)
+        )
     _emit_reports([report], options)
 
 

@@ -9,9 +9,18 @@ from unittest.mock import AsyncMock, patch
 from rich.console import Console
 from typer.testing import CliRunner
 
-from cve_search.cli import app, main
-from cve_search.models import PoCRepo, PortReport, ScoredFinding, ScriptOutput, ServiceTarget, VersionMatchStatus, VulnCandidate
-from cve_search.renderer import render_json, render_text
+from cve_search.cli import _build_scan_options, _run_with_aggregator, app, main
+from cve_search.models import (
+    OutputFormat,
+    PoCRepo,
+    PortReport,
+    ScoredFinding,
+    ScriptOutput,
+    ServiceTarget,
+    VersionMatchStatus,
+    VulnCandidate,
+)
+from cve_search.renderer import _format_signals, _strip_ansi, render_json, render_text
 
 runner = CliRunner()
 
@@ -230,3 +239,194 @@ def test_app_config_prefers_cve_search_github_token(monkeypatch) -> None:
 
     monkeypatch.delenv("CVE_SEARCH_GITHUB_TOKEN")
     assert AppConfig.from_env().github_token == "gh_fallback"
+
+
+def _attach_distro_backport(target: ServiceTarget, distro: str) -> ServiceTarget:
+    """Attach distro_backport safely both before and after ServiceTarget adds the slot."""
+    if hasattr(target, "distro_backport"):
+        target.distro_backport = distro  # type: ignore[attr-defined]
+        return target
+
+    class _TargetWithBackport(ServiceTarget):
+        pass
+
+    wrapped = _TargetWithBackport(
+        host=target.host,
+        port=target.port,
+        protocol=target.protocol,
+        state=target.state,
+        service_name=target.service_name,
+        raw_product=target.raw_product,
+        raw_version=target.raw_version,
+        extrainfo=target.extrainfo,
+        ostype=target.ostype,
+        raw_cpes=list(target.raw_cpes),
+        script_outputs=list(target.script_outputs),
+        canonical_vendor=target.canonical_vendor,
+        canonical_product=target.canonical_product,
+        vendor_aliases=list(target.vendor_aliases),
+        clean_version=target.clean_version,
+        cpe_candidates=list(target.cpe_candidates),
+    )
+    wrapped.distro_backport = distro  # type: ignore[attr-defined]
+    return wrapped
+
+
+def test_renderer_preserves_exact_fallback_and_lowercase_tags() -> None:
+    rep = _fake_report()
+    rep.findings[0].tags = []
+    rep.findings[0].candidate.version_match = VersionMatchStatus.EXACT
+
+    assert "[exact]" in _format_signals(rep.findings[0])
+
+    compact_buf = StringIO()
+    render_text([rep], Console(file=compact_buf, force_terminal=False, width=140), verbose=False)
+    assert "[exact]" in compact_buf.getvalue()
+
+    # Lowercase markup-like tag names must never be eaten by Rich.
+    rep.findings[0].tags = ["in_range", "bold", "red"]
+    tag_compact_buf = StringIO()
+    tag_verbose_buf = StringIO()
+    render_text([rep], Console(file=tag_compact_buf, force_terminal=False, width=140), verbose=False)
+    render_text([rep], Console(file=tag_verbose_buf, force_terminal=False, width=140), verbose=True)
+    for rendered in (tag_compact_buf.getvalue(), tag_verbose_buf.getvalue()):
+        assert "[in_range]" in rendered
+        assert "[bold]" in rendered
+        assert "[red]" in rendered
+
+
+def test_renderer_strips_ansi_escape_sequences() -> None:
+    assert _strip_ansi("\x1b[31mRED\x1b[0m\x1b]0;EvilTitle\x07\x07ok\n\tend") == "REDok\n\tend"
+
+    rep = _fake_report(product="\x1b[31mRED_BANNER\x1b[0m", version="1.0")
+    rep.findings[0].candidate.description = "Desc \x1b[31mRED_DESC\x1b[0m \x1b]8;;http://evil\x07link\x1b]8;;\x07"
+    rep.findings[0].short_reason = "Short \x1b[32mRED_SHORT\x1b[0m"
+    rep.target.script_outputs = [
+        ScriptOutput(script_id="http-title", output="\x1b[31mRED_SCRIPT\x1b[0m\nLine2")
+    ]
+    rep.warnings = ["Warn \x1b[33mRED_WARN\x1b[0m"]
+
+    out_buf = StringIO()
+    err_buf = StringIO()
+    out_con = Console(file=out_buf, force_terminal=False, width=140)
+    err_con = Console(file=err_buf, force_terminal=False, width=140)
+
+    render_text([rep], out_con, verbose=False, err_console=err_con)
+    render_text([rep], out_con, verbose=True, err_console=err_con)
+
+    stdout_text = out_buf.getvalue()
+    stderr_text = err_buf.getvalue()
+    assert "\x1b" not in stdout_text
+    assert "\x1b" not in stderr_text
+    assert "RED_BANNER" in stdout_text
+    assert "RED_DESC" in stdout_text
+    assert "RED_SHORT" in stdout_text
+    assert "RED_SCRIPT" in stdout_text
+    assert "RED_WARN" in stderr_text
+
+
+def test_renderer_verbose_shows_github_poc_safety_warning() -> None:
+    rep_with_poc = _fake_report()
+    rep_with_poc.findings[0].candidate.poc_repos = [
+        PoCRepo(
+            full_name="attacker/cve-poc",
+            url="https://github.com/attacker/cve-poc",
+            stars=42,
+            description="Sample PoC",
+        )
+    ]
+
+    buf_with_poc = StringIO()
+    render_text([rep_with_poc], Console(file=buf_with_poc, force_terminal=False, width=140), verbose=True)
+    assert "przejrzyj kod" in buf_with_poc.getvalue().lower()
+
+    rep_without_poc = _fake_report()
+    buf_without_poc = StringIO()
+    render_text([rep_without_poc], Console(file=buf_without_poc, force_terminal=False, width=140), verbose=True)
+    assert "przejrzyj kod" not in buf_without_poc.getvalue().lower()
+
+
+def test_renderer_shows_distro_backport_indicator_in_compact_and_verbose() -> None:
+    rep = _fake_report()
+    rep.target = _attach_distro_backport(rep.target, "Ubuntu")
+
+    compact_buf = StringIO()
+    render_text([rep], Console(file=compact_buf, force_terminal=False, width=140), verbose=False)
+    assert "[backport?]" in compact_buf.getvalue()
+
+    verbose_buf = StringIO()
+    render_text([rep], Console(file=verbose_buf, force_terminal=False, width=140), verbose=True)
+    verbose_out = verbose_buf.getvalue()
+    assert "Ubuntu" in verbose_out
+    assert "backport" in verbose_out.lower()
+
+    parsed_json = json.loads(render_json([rep]))
+    assert parsed_json[0]["distro_backport"] == "Ubuntu"
+
+
+def test_build_scan_options_helper() -> None:
+    default_opts = _build_scan_options()
+    assert default_opts.top_n == 1
+    assert default_opts.min_cvss is None
+    assert default_opts.only_exploits is False
+    assert default_opts.include_dos is False
+    assert default_opts.offline is False
+    assert default_opts.no_cache is False
+    assert default_opts.verbose is False
+    assert default_opts.output_format == OutputFormat.TEXT
+    assert default_opts.github_top == 3
+
+    custom_opts = _build_scan_options(
+        top_n=5,
+        min_cvss=7.5,
+        only_exploits=True,
+        include_dos=True,
+        offline=True,
+        no_cache=True,
+        verbose=True,
+        json_output=True,
+        github_top=10,
+    )
+    assert custom_opts.top_n == 5
+    assert custom_opts.min_cvss == 7.5
+    assert custom_opts.only_exploits is True
+    assert custom_opts.include_dos is True
+    assert custom_opts.offline is True
+    assert custom_opts.no_cache is True
+    assert custom_opts.verbose is True
+    assert custom_opts.output_format == OutputFormat.JSON
+    assert custom_opts.github_top == 10
+
+
+def test_run_with_aggregator_calls_aclose_when_present() -> None:
+    class _ClosableAgg:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def work(self) -> str:
+            return "ok"
+
+        async def fail(self) -> str:
+            raise RuntimeError("boom")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    agg_ok = _ClosableAgg()
+    assert _run_with_aggregator(agg_ok, lambda a: a.work()) == "ok"  # type: ignore[arg-type]
+    assert agg_ok.closed is True
+
+    agg_err = _ClosableAgg()
+    try:
+        _run_with_aggregator(agg_err, lambda a: a.fail())  # type: ignore[arg-type]
+    except RuntimeError as exc:
+        assert str(exc) == "boom"
+    else:
+        raise AssertionError("Expected RuntimeError")
+    assert agg_err.closed is True
+
+    class _LegacyAgg:
+        async def work(self) -> str:
+            return "legacy"
+
+    assert _run_with_aggregator(_LegacyAgg(), lambda a: a.work()) == "legacy"  # type: ignore[arg-type]

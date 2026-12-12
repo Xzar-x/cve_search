@@ -67,16 +67,16 @@ python3 -m venv .venv
 By default, `cve-search scan <target>` runs Nmap with:
 
 ```text
-nmap -sV -oX - -p- -T4 --min-rate 5000 -- <target>
+nmap -sV -Pn -oX - -p- -T4 --min-rate 1500 -- <target>
 ```
 
 ```bash
-# Default scan (-sV -p- --min-rate 5000 -T4), top 1 finding per port
+# Default scan (-sV -Pn -p- --min-rate 1500 -T4), top 1 finding per port
 cve-search scan 10.129.248.123
 
 # Override ports, timing, or extra Nmap flags
 cve-search scan 10.129.248.123 -p 22,80 -T 5
-cve-search scan 10.129.248.123 -p 22,80 --nmap-args "-Pn --min-rate 1000"
+cve-search scan 10.129.248.123 -p 22,80 --nmap-args "--min-rate 1000 --open"
 
 # Include lightweight NSE scripts (http-title, http-auth, http-headers, ssh-auth-methods)
 cve-search scan 10.129.248.123 -p 22,80 --scripts
@@ -85,7 +85,7 @@ cve-search scan 10.129.248.123 -p 22,80 --scripts
 cve-search scan 10.129.248.123 -p 22,80 -n 3 -v
 ```
 
-*(Note: output flags like `-oN`, `-oG`, `-oA`, `-oS`, or `-oX <file>` are blocked in `--nmap-args` because `cve-search` reads Nmap's XML stream from stdout via `-oX -`.)*
+*(Note: `--nmap-args` enforces a strict allowlist of safe Nmap flags — dangerous or conflicting flags such as `-iL`, `--script`, `--script-args`, `--stylesheet`, `-oN`, `-oG`, `-oA`, `-oS`, or `-oX <file>` are rejected because `cve-search` reads Nmap's XML stream from stdout via `-oX -`.)*
 
 ### 2. Parse existing Nmap XML or `stdin` (`parse` / smart dispatch)
 
@@ -136,7 +136,7 @@ cve-search cache clear
 | `-n, --top INT` | Number of top findings per port (default: `1`) |
 | `-p, --ports TEXT` | Nmap port specification (default: `-p-`) |
 | `-T, --timing INT` | Nmap timing template `0..5` (default: `4`) |
-| `--nmap-args TEXT` | Extra safe Nmap flags (overrides default `--min-rate`, `-T`, `-p-` if specified) |
+| `--nmap-args TEXT` | Extra allowlisted Nmap flags (overrides default `--min-rate`, `-T`, `-p-` if specified) |
 | `--scripts` | Run lightweight NSE scripts (`http-title,http-auth,http-headers,ssh-auth-methods`) |
 | `--nmap-timeout INT` | Nmap subprocess timeout in seconds (default: `300`) |
 | `--min-cvss FLOAT` | Minimum CVSS base score filter |
@@ -149,6 +149,21 @@ cve-search cache clear
 
 ---
 
+## Output Indicators & Security Notes
+
+- **Version & backport indicators:**
+  - `[?ver]` — version match could not be strictly verified against structured affected ranges (verify manually before relying on it).
+  - `[~ver]` — matched on `major.minor` only.
+  - `[backport?]` — a Linux distribution package was detected (e.g., Ubuntu, Debian, RHEL, Alpine); upstream version numbers may already include backported security patches. Detailed distro notes also appear in `-v`/`--verbose` mode.
+- **XML & terminal hardening:**
+  - Nmap XML input is parsed with `defusedxml` to protect against XXE and XML entity expansion attacks.
+  - ANSI escape sequences and stray control characters are stripped from untrusted Nmap banners, script outputs, and upstream descriptions before terminal rendering.
+  - `--nmap-args` validates every token against a strict allowlist of safe Nmap options.
+- **GitHub PoC safety:**
+  - Public GitHub PoC repositories are unverified third-party code and may contain fake exploits or malware. Always review PoC source code before executing it (a reminder is also displayed in `-v`/`--verbose` output whenever GitHub PoCs are listed).
+
+---
+
 ## Development & Tests
 
 ```bash
@@ -157,4 +172,4 @@ python3 -m venv .venv
 .venv/bin/pytest -v
 ```
 
-Default Nmap parameters (`DEFAULT_NMAP_PORTS`, `DEFAULT_NMAP_TIMING`, `DEFAULT_NMAP_MIN_RATE`) can also be customized directly in `src/cve_search/config.py`.
+Default Nmap parameters (`DEFAULT_NMAP_PN`, `DEFAULT_NMAP_PORTS`, `DEFAULT_NMAP_TIMING`, `DEFAULT_NMAP_MIN_RATE`) can also be customized directly in `src/cve_search/config.py`.
