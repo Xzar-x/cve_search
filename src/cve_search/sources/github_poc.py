@@ -7,6 +7,8 @@ from cve_search.config import DEFAULT_HTTP_TIMEOUT, GITHUB_SEARCH_URL
 from cve_search.models import PoCRepo
 from cve_search.sources.base import dict_to_poc, poc_to_dict
 
+EMPTY_POC_CACHE_TTL = 1800  # 30 minutes for empty PoC responses
+
 
 class GithubPocClient:
     """Enriches top vulnerability candidates with GitHub PoC repositories."""
@@ -45,7 +47,10 @@ class GithubPocClient:
         if self.cache is not None and not self.no_cache:
             cached = self.cache.get("github_poc", canonical)
             if isinstance(cached, list):
-                return [dict_to_poc(item) for item in cached], None
+                try:
+                    return [dict_to_poc(item) for item in cached], None
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    pass
 
         if offline or self._rate_limited:
             return [], None
@@ -87,6 +92,9 @@ class GithubPocClient:
             if own_client and client is not None:
                 await client.aclose()
 
+        if not isinstance(payload, dict):
+            return [], "GitHub API zwrócił nieoczekiwany format JSON."
+
         needle = canonical.lower()
         repos: list[PoCRepo] = []
         for item in payload.get("items") or []:
@@ -113,7 +121,13 @@ class GithubPocClient:
 
         repos.sort(key=lambda r: r.stars, reverse=True)
         if self.cache is not None and not self.no_cache:
-            self.cache.set("github_poc", canonical, [poc_to_dict(r) for r in repos])
+            ttl = EMPTY_POC_CACHE_TTL if not repos else None
+            self.cache.set(
+                "github_poc",
+                canonical,
+                [poc_to_dict(r) for r in repos],
+                ttl_seconds=ttl,
+            )
 
         warning = (
             "Wyczerpano limit GitHub API (X-RateLimit-Remaining: 0) — wstrzymano kolejne zapytania."

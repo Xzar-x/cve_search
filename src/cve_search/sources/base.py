@@ -27,18 +27,30 @@ class SourceResult:
 
 def _extract_nvd_metrics(metrics: dict[str, Any]) -> tuple[float | None, str]:
     """Extract highest-priority CVSS score and severity from NVD metrics object."""
+    if not isinstance(metrics, dict):
+        return None, ""
     for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV40", "cvssMetricV2"):
         metric_list = metrics.get(key)
         if not isinstance(metric_list, list) or not metric_list:
             continue
-        first = metric_list[0]
-        if not isinstance(first, dict):
+        dict_items = [m for m in metric_list if isinstance(m, dict)]
+        if not dict_items:
             continue
-        cvss_data = first.get("cvssData") or {}
-        score = cvss_data.get("baseScore")
-        severity = cvss_data.get("baseSeverity") or first.get("baseSeverity") or ""
-        if score is not None:
-            return float(score), str(severity).upper()
+        ordered = sorted(
+            dict_items,
+            key=lambda m: 0 if str(m.get("type") or "").strip().lower() == "primary" else 1,
+        )
+        for item in ordered:
+            cvss_data = item.get("cvssData") or {}
+            if not isinstance(cvss_data, dict):
+                continue
+            score = cvss_data.get("baseScore")
+            severity = cvss_data.get("baseSeverity") or item.get("baseSeverity") or ""
+            if score is not None:
+                try:
+                    return float(score), str(severity).upper()
+                except (TypeError, ValueError):
+                    continue
     return None, ""
 
 
@@ -159,6 +171,8 @@ def parse_nvd_cve_item(cve_dict: dict[str, Any], source_name: str = "nvd") -> Vu
     """Parse an NVD API v2 CVE object (shared by NvdClient and CirclClient fkie_nvd)."""
     if not isinstance(cve_dict, dict):
         return None
+    if str(cve_dict.get("vulnStatus") or "").strip().lower() == "rejected":
+        return None
     vuln_id = str(cve_dict.get("id") or "").strip().upper()
     if not vuln_id:
         return None
@@ -171,6 +185,10 @@ def parse_nvd_cve_item(cve_dict: dict[str, Any], source_name: str = "nvd") -> Vu
             break
     if not description and descriptions and isinstance(descriptions[0], dict):
         description = str(descriptions[0].get("value") or "").strip()
+
+    desc_lower = description.lstrip().lower()
+    if desc_lower.startswith("** reject **") or desc_lower.startswith("rejected reason:"):
+        return None
 
     cvss_score, cvss_severity = _extract_nvd_metrics(cve_dict.get("metrics") or {})
 
@@ -237,6 +255,8 @@ def exploit_to_dict(exp: ExploitRef) -> dict[str, Any]:
 
 def dict_to_exploit(data: dict[str, Any]) -> ExploitRef:
     """Deserialize ExploitRef from a cached dictionary."""
+    if not isinstance(data, dict):
+        raise TypeError("Expected dict for ExploitRef")
     return ExploitRef(
         source=str(data.get("source", "")),
         exploit_id=str(data.get("exploit_id", "")),
@@ -261,6 +281,8 @@ def poc_to_dict(poc: PoCRepo) -> dict[str, Any]:
 
 def dict_to_poc(data: dict[str, Any]) -> PoCRepo:
     """Deserialize PoCRepo from a cached dictionary."""
+    if not isinstance(data, dict):
+        raise TypeError("Expected dict for PoCRepo")
     return PoCRepo(
         full_name=str(data.get("full_name", "")),
         url=str(data.get("url", "")),
@@ -306,11 +328,15 @@ def candidate_to_dict(c: VulnCandidate) -> dict[str, Any]:
 
 def dict_to_candidate(data: dict[str, Any]) -> VulnCandidate:
     """Deserialize VulnCandidate from a cached dictionary."""
+    if not isinstance(data, dict):
+        raise TypeError("Expected dict for VulnCandidate")
+    raw_cvss = data.get("cvss_score")
+    cvss_score = float(raw_cvss) if raw_cvss is not None else None
     return VulnCandidate(
         vuln_id=str(data["vuln_id"]),
         title=str(data.get("title", "")),
         description=str(data.get("description", "")),
-        cvss_score=data.get("cvss_score"),
+        cvss_score=cvss_score,
         cvss_severity=str(data.get("cvss_severity", "")),
         published=str(data.get("published", "")),
         sources=set(data.get("sources") or []),

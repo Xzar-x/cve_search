@@ -33,7 +33,11 @@ class CisaKevClient:
         if self.cache is not None and not self.no_cache:
             cached = self.cache.get("cisa_kev", "catalog")
             if isinstance(cached, dict):
-                return cached, warnings
+                try:
+                    if all(isinstance(k, str) and isinstance(v, dict) for k, v in cached.items()):
+                        return cached, warnings
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    pass
 
         if offline:
             return {}, warnings
@@ -62,6 +66,10 @@ class CisaKevClient:
         finally:
             if own_client and client is not None:
                 await client.aclose()
+
+        if not isinstance(payload, dict):
+            warnings.append("CISA KEV zwrócił nieoczekiwany format JSON.")
+            return {}, warnings
 
         kev_map: dict[str, dict[str, Any]] = {}
         for item in payload.get("vulnerabilities") or []:

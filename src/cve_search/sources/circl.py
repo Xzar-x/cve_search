@@ -13,13 +13,14 @@ from cve_search.config import (
     CIRCL_SEARCH_URL,
     DEFAULT_HTTP_TIMEOUT,
 )
-from cve_search.models import ServiceTarget, VersionRange, VulnCandidate
+from cve_search.models import ServiceTarget, VersionMatchStatus, VersionRange, VulnCandidate
 from cve_search.sources.base import (
     SourceResult,
     candidate_to_dict,
     dict_to_candidate,
     parse_nvd_cve_item,
 )
+from cve_search.version_matcher import evaluate_candidate_version
 
 _CWE_RE = re.compile(r"CWE-\d+", re.IGNORECASE)
 _UNSPECIFIED_BOUNDS = {"", "*", "unspecified", "n/a", "none"}
@@ -39,7 +40,10 @@ def _extract_cve5_metrics(containers: dict[str, Any]) -> tuple[float | None, str
         for block in metric_blocks:
             cvss_obj = block.get(key)
             if isinstance(cvss_obj, dict) and cvss_obj.get("baseScore") is not None:
-                score = float(cvss_obj["baseScore"])
+                try:
+                    score = float(cvss_obj["baseScore"])
+                except (TypeError, ValueError):
+                    continue
                 severity = str(cvss_obj.get("baseSeverity") or "").upper()
                 return score, severity
     return None, ""
@@ -50,6 +54,10 @@ def parse_cve5_item(cve5_dict: dict[str, Any], source_name: str = "circl") -> Vu
     if not isinstance(cve5_dict, dict):
         return None
     meta = cve5_dict.get("cveMetadata") or {}
+    if not isinstance(meta, dict):
+        return None
+    if str(meta.get("state") or "").strip().upper() == "REJECTED":
+        return None
     vuln_id = str(meta.get("cveId") or "").strip().upper()
     if not vuln_id:
         return None
@@ -66,6 +74,10 @@ def parse_cve5_item(cve5_dict: dict[str, Any], source_name: str = "circl") -> Vu
             break
     if not description and descriptions and isinstance(descriptions[0], dict):
         description = str(descriptions[0].get("value") or "").strip()
+
+    desc_lower = description.lstrip().lower()
+    if desc_lower.startswith("** reject **") or desc_lower.startswith("rejected reason:"):
+        return None
 
     cvss_score, cvss_severity = _extract_cve5_metrics(containers)
 
@@ -104,6 +116,9 @@ def parse_cve5_item(cve5_dict: dict[str, Any], source_name: str = "circl") -> Vu
         product = str(aff.get("product") or "").strip().lower() or None
         for ver_entry in aff.get("versions") or []:
             if not isinstance(ver_entry, dict):
+                continue
+            version_type = str(ver_entry.get("versionType") or "").strip().lower()
+            if version_type == "git":
                 continue
             status = str(ver_entry.get("status") or "affected").lower()
             if status != "affected":
@@ -249,13 +264,17 @@ class CirclClient:
             pairs = [(target.canonical_product, target.canonical_product)]
 
         candidates: list[VulnCandidate] = []
+        ver_scope = target.clean_version.strip().lower() if target.clean_version else "*"
         for vendor, product in pairs:
-            cache_key = f"{vendor}/{product}".lower()
+            cache_key = f"{vendor}/{product}:{ver_scope}".lower()
             if self.cache is not None and not self.no_cache:
                 cached = self.cache.get("circl_search", cache_key)
                 if isinstance(cached, list):
-                    candidates.extend(dict_to_candidate(item) for item in cached)
-                    continue
+                    try:
+                        candidates.extend([dict_to_candidate(item) for item in cached])
+                        continue
+                    except (ValueError, TypeError, KeyError, AttributeError):
+                        pass
 
             if offline:
                 continue
@@ -268,6 +287,12 @@ class CirclClient:
             if not payload:
                 continue
             parsed = _parse_circl_search_payload(payload)
+            if target.clean_version:
+                parsed = [
+                    cand
+                    for cand in parsed
+                    if evaluate_candidate_version(cand, target)[0] != VersionMatchStatus.MISMATCH
+                ]
             if self.cache is not None and not self.no_cache:
                 self.cache.set("circl_search", cache_key, [candidate_to_dict(c) for c in parsed])
             candidates.extend(parsed)
@@ -286,7 +311,10 @@ class CirclClient:
         if self.cache is not None and not self.no_cache:
             cached = self.cache.get("circl_cve", canonical)
             if isinstance(cached, dict):
-                return dict_to_candidate(cached), warnings
+                try:
+                    return dict_to_candidate(cached), warnings
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    pass
 
         if offline:
             return None, warnings
@@ -308,10 +336,16 @@ class CirclClient:
             candidate = parse_nvd_cve_item(payload, source_name="circl")
         elif "id" in payload:
             cvss_val = payload.get("cvss")
+            cvss_score: float | None = None
+            if cvss_val is not None:
+                try:
+                    cvss_score = float(cvss_val)
+                except (TypeError, ValueError):
+                    cvss_score = None
             candidate = VulnCandidate(
                 vuln_id=str(payload["id"]).upper(),
                 description=str(payload.get("summary") or ""),
-                cvss_score=float(cvss_val) if cvss_val is not None else None,
+                cvss_score=cvss_score,
                 published=str(payload.get("Published") or ""),
                 sources={"circl"},
                 references=[str(u) for u in (payload.get("references") or []) if u],

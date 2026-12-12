@@ -8,6 +8,8 @@ import time
 from typing import Any, Iterator
 
 
+CACHE_SCHEMA_VERSION = "v2"
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS kv_cache (
     cache_key TEXT PRIMARY KEY,
@@ -47,8 +49,12 @@ class SqliteCache:
             conn.close()
 
     @staticmethod
+    def _versioned_namespace(namespace: str) -> str:
+        return f"{CACHE_SCHEMA_VERSION}:{namespace}"
+
+    @staticmethod
     def _make_key(namespace: str, key: str) -> str:
-        return f"{namespace}:{key}"
+        return f"{SqliteCache._versioned_namespace(namespace)}:{key}"
 
     def get(self, namespace: str, key: str) -> Any | None:
         """Fetch a cached JSON payload if present and not expired."""
@@ -63,10 +69,19 @@ class SqliteCache:
             if row is None:
                 return None
             payload_json, expires_at = row
-            if now > float(expires_at):
+            try:
+                expires_val = float(expires_at)
+            except (ValueError, TypeError):
                 conn.execute("DELETE FROM kv_cache WHERE cache_key = ?", (composite_key,))
                 return None
-            return json.loads(payload_json)
+            if now > expires_val:
+                conn.execute("DELETE FROM kv_cache WHERE cache_key = ?", (composite_key,))
+                return None
+            try:
+                return json.loads(payload_json)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                conn.execute("DELETE FROM kv_cache WHERE cache_key = ?", (composite_key,))
+                return None
 
     def set(
         self,
@@ -77,6 +92,7 @@ class SqliteCache:
     ) -> None:
         """Store a JSON-serializable value in the cache with TTL."""
         self._ensure_init()
+        versioned_ns = self._versioned_namespace(namespace)
         composite_key = self._make_key(namespace, key)
         ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
         now = time.time()
@@ -93,7 +109,7 @@ class SqliteCache:
                     created_at = excluded.created_at,
                     expires_at = excluded.expires_at
                 """,
-                (composite_key, namespace, payload_json, now, expires_at),
+                (composite_key, versioned_ns, payload_json, now, expires_at),
             )
 
     def clear(self, namespace: str | None = None) -> int:
@@ -103,7 +119,11 @@ class SqliteCache:
             if namespace is None:
                 cur = conn.execute("DELETE FROM kv_cache")
             else:
-                cur = conn.execute("DELETE FROM kv_cache WHERE namespace = ?", (namespace,))
+                versioned_ns = self._versioned_namespace(namespace)
+                cur = conn.execute(
+                    "DELETE FROM kv_cache WHERE namespace IN (?, ?)",
+                    (versioned_ns, namespace),
+                )
             return cur.rowcount
 
     def stats(self) -> dict[str, int]:

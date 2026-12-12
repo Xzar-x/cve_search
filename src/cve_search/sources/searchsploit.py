@@ -1,6 +1,7 @@
 """Local Exploit-DB client using the `searchsploit -j` CLI wrapper."""
 
 import asyncio
+from dataclasses import replace
 import json
 import re
 import shutil
@@ -8,8 +9,8 @@ from typing import Any
 
 from cve_search.cache import SqliteCache
 from cve_search.config import DEFAULT_SEARCHSPLOIT_TIMEOUT
-from cve_search.models import ExploitRef, VersionMatchStatus, VulnCandidate
-from cve_search.sources.base import dict_to_exploit, exploit_to_dict
+from cve_search.models import ExploitRef, ServiceTarget, VersionMatchStatus, VulnCandidate
+from cve_search.sources.base import SourceResult, dict_to_exploit, exploit_to_dict
 from cve_search.version_matcher import match_searchsploit_title
 
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
@@ -29,13 +30,16 @@ class SearchSploitClient:
         self.timeout = timeout
         self.cache = cache
         self.no_cache = no_cache
-        self.last_warnings: list[str] = []
 
-    async def _run_searchsploit(self, terms: list[str]) -> dict[str, Any] | None:
+    async def _run_searchsploit(
+        self,
+        terms: list[str],
+        warnings: list[str],
+    ) -> dict[str, Any] | None:
         if shutil.which("searchsploit") is None:
             msg = "Brak narzędzia 'searchsploit' w PATH — pominięto lokalną bazę Exploit-DB."
-            if msg not in self.last_warnings:
-                self.last_warnings.append(msg)
+            if msg not in warnings:
+                warnings.append(msg)
             return None
 
         proc = await asyncio.create_subprocess_exec(
@@ -50,17 +54,17 @@ class SearchSploitClient:
                 proc.communicate(),
                 timeout=self.timeout,
             )
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             proc.kill()
             await proc.wait()
-            self.last_warnings.append(
+            warnings.append(
                 f"Przekroczono limit czasu ({self.timeout}s) dla searchsploit {' '.join(terms)}."
             )
             return None
 
         if proc.returncode != 0:
             err = stderr_bytes.decode("utf-8", errors="replace").strip()
-            self.last_warnings.append(err or f"searchsploit zakończył się kodem {proc.returncode}.")
+            warnings.append(err or f"searchsploit zakończył się kodem {proc.returncode}.")
             return None
 
         raw_out = stdout_bytes.decode("utf-8", errors="replace").strip()
@@ -69,7 +73,7 @@ class SearchSploitClient:
         try:
             data = json.loads(raw_out)
         except json.JSONDecodeError:
-            self.last_warnings.append("searchsploit zwrócił niepoprawny JSON.")
+            warnings.append("searchsploit zwrócił niepoprawny JSON.")
             return None
         return data if isinstance(data, dict) else None
 
@@ -103,51 +107,126 @@ class SearchSploitClient:
         found = [c.upper() for c in _CVE_RE.findall(codes or "")]
         return list(dict.fromkeys(found))
 
-    async def search_service(self, product: str, version: str = "") -> list[VulnCandidate]:
+    @staticmethod
+    def _build_base_variants(product: str, target: ServiceTarget | None = None) -> list[list[str]]:
+        """Build deduplicated safe search term variants from product and optional ServiceTarget."""
+        variants: list[list[str]] = []
+        seen: set[tuple[str, ...]] = set()
+
+        def _add(terms: list[str]) -> None:
+            clean = [t for t in terms if t and not t.startswith("-")]
+            if not clean:
+                return
+            key = tuple(t.lower() for t in clean)
+            if key not in seen:
+                seen.add(key)
+                variants.append(clean)
+
+        product_terms = [t for t in product.strip().split() if t and not t.startswith("-")]
+        if product_terms:
+            _add(product_terms)
+            if len(product_terms) > 1:
+                _add([product_terms[0]])
+
+        if target is not None:
+            canon_prod = [
+                t
+                for t in target.canonical_product.replace("_", " ").split()
+                if t and not t.startswith("-")
+            ]
+            canon_vend = [
+                t
+                for t in target.canonical_vendor.replace("_", " ").split()
+                if t and not t.startswith("-")
+            ]
+            if canon_prod:
+                _add(canon_prod)
+            if (
+                canon_vend
+                and canon_prod
+                and [t.lower() for t in canon_vend] != [t.lower() for t in canon_prod]
+            ):
+                _add([*canon_vend, *canon_prod])
+
+        return variants
+
+    async def search_service(
+        self,
+        product: str,
+        version: str = "",
+        target: ServiceTarget | None = None,
+    ) -> SourceResult:
         """Search Exploit-DB for a service product and optional clean version."""
-        self.last_warnings = []
-        clean_prod = product.strip()
-        if not clean_prod:
-            return []
+        warnings: list[str] = []
+        base_variants = self._build_base_variants(product, target=target)
+        if not base_variants:
+            return SourceResult(candidates=[], warnings=warnings)
 
-        product_terms = [t for t in clean_prod.split() if t and not t.startswith("-")]
-        if not product_terms:
-            return []
+        if shutil.which("searchsploit") is None:
+            warnings.append(
+                "Brak narzędzia 'searchsploit' w PATH — pominięto lokalną bazę Exploit-DB."
+            )
+            return SourceResult(candidates=[], warnings=warnings)
 
-        rows: list[dict[str, Any]] = []
-        used_fallback = False
+        clean_ver = version.strip()
+        ver_term = ""
+        if clean_ver and not clean_ver.startswith("-"):
+            mm_match = _MAJOR_MINOR_RE.match(clean_ver)
+            candidate_ver = mm_match.group(1) if mm_match else clean_ver
+            if candidate_ver and not candidate_ver.startswith("-"):
+                ver_term = candidate_ver
 
-        if version:
-            mm_match = _MAJOR_MINOR_RE.match(version.strip())
-            ver_term = mm_match.group(1) if mm_match else version.strip()
-            query_terms = [*product_terms, ver_term] if ver_term and not ver_term.startswith("-") else product_terms
-            data = await self._run_searchsploit(query_terms)
-            if data:
-                rows = list(data.get("RESULTS_EXPLOIT") or [])
+        raw_rows: list[dict[str, Any]] = []
+        seen_row_keys: set[str] = set()
 
-            if not rows:
-                used_fallback = True
-                data = await self._run_searchsploit(product_terms)
-                if data:
-                    rows = list(data.get("RESULTS_EXPLOIT") or [])[:50]
+        def _collect_rows(data: dict[str, Any] | None) -> None:
+            if not data:
+                return
+            for row in data.get("RESULTS_EXPLOIT") or []:
+                if not isinstance(row, dict):
+                    continue
+                edb_id = str(row.get("EDB-ID") or "").strip()
+                row_key = (
+                    f"id:{edb_id}"
+                    if edb_id
+                    else f"title:{str(row.get('Title') or '').strip()}|{str(row.get('Path') or '').strip()}"
+                )
+                if row_key not in seen_row_keys:
+                    seen_row_keys.add(row_key)
+                    raw_rows.append(row)
+
+        if ver_term:
+            for variant in base_variants:
+                data = await self._run_searchsploit([*variant, ver_term], warnings)
+                _collect_rows(data)
+
+            if not raw_rows:
+                for variant in base_variants:
+                    data = await self._run_searchsploit(variant, warnings)
+                    _collect_rows(data)
         else:
-            data = await self._run_searchsploit(product_terms)
-            if data:
-                rows = list(data.get("RESULTS_EXPLOIT") or [])[:30]
+            for variant in base_variants:
+                data = await self._run_searchsploit(variant, warnings)
+                _collect_rows(data)
 
-        candidates: list[VulnCandidate] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
+        matched_pairs: list[tuple[dict[str, Any], ExploitRef]] = []
+        for row in raw_rows:
             exp = self._row_to_exploit_ref(row)
             if not exp.exploit_id and not exp.title:
                 continue
 
-            if used_fallback and version:
-                status = match_searchsploit_title(exp.title, version)
+            if clean_ver and not clean_ver.startswith("-"):
+                status = match_searchsploit_title(exp.title, clean_ver)
                 if status == VersionMatchStatus.MISMATCH:
                     continue
 
+            matched_pairs.append((row, exp))
+
+        limit = 50 if (clean_ver and not clean_ver.startswith("-")) else 30
+        matched_pairs = matched_pairs[:limit]
+
+        candidates: list[VulnCandidate] = []
+        for row, exp in matched_pairs:
             cves = self._extract_cves(str(row.get("Codes") or ""))
             vuln_ids = cves if cves else [f"EDB-{exp.exploit_id}"]
             tags_str = str(row.get("Tags") or "").lower()
@@ -164,30 +243,34 @@ class SearchSploitClient:
                         description=exp.title,
                         published=str(row.get("Date_Published") or ""),
                         sources={"searchsploit"},
-                        exploits=[exp],
+                        exploits=[replace(exp)],
                         raw_metadata=raw_meta,
                     )
                 )
 
-        return candidates
+        return SourceResult(candidates=candidates, warnings=list(dict.fromkeys(warnings)))
 
-    async def search_by_cve(self, cve_id: str) -> list[ExploitRef]:
+    async def search_by_cve(self, cve_id: str) -> tuple[list[ExploitRef], list[str]]:
         """Lookup Exploit-DB entries matching a specific CVE ID."""
+        warnings: list[str] = []
         canonical_cve = cve_id.strip().upper()
         if not canonical_cve:
-            return []
+            return [], warnings
 
         if self.cache is not None and not self.no_cache:
             cached = self.cache.get("edb_cve", canonical_cve)
             if isinstance(cached, list):
-                return [dict_to_exploit(item) for item in cached]
+                try:
+                    return [dict_to_exploit(item) for item in cached], warnings
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    pass
 
         numeric_part = re.sub(r"^CVE-", "", canonical_cve, flags=re.IGNORECASE)
         if not _CVE_NUMERIC_RE.fullmatch(numeric_part):
-            return []
-        data = await self._run_searchsploit(["--cve", numeric_part])
+            return [], warnings
+        data = await self._run_searchsploit(["--cve", numeric_part], warnings)
         if not data:
-            return []
+            return [], list(dict.fromkeys(warnings))
 
         exploits: list[ExploitRef] = []
         for row in data.get("RESULTS_EXPLOIT") or []:
@@ -197,4 +280,4 @@ class SearchSploitClient:
         if self.cache is not None and not self.no_cache:
             self.cache.set("edb_cve", canonical_cve, [exploit_to_dict(e) for e in exploits])
 
-        return exploits
+        return exploits, list(dict.fromkeys(warnings))

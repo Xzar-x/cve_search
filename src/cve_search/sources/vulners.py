@@ -1,5 +1,11 @@
-"""Optional Vulners API client activated only when VULNERS_API_KEY is configured."""
+"""Optional Vulners API client activated only when VULNERS_API_KEY is configured.
 
+Note: `VULNERS_SEARCH_URL` currently targets legacy v3 `/api/v3/burp/software/`
+(accepting `software`, `version`, `type` in {"software", "cpe"}). Modern Vulners
+auditing has transitioned to `POST /api/v4/audit/software/` using `X-Api-Key`.
+"""
+
+from dataclasses import replace
 import re
 
 import httpx
@@ -10,6 +16,7 @@ from cve_search.models import ExploitRef, ServiceTarget, VulnCandidate
 from cve_search.sources.base import SourceResult, candidate_to_dict, dict_to_candidate
 
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
+_EDB_PREFIX_RE = re.compile(r"^EDB(?:-ID)?\s*:\s*(\d+)$", re.IGNORECASE)
 
 
 class VulnersClient:
@@ -47,7 +54,10 @@ class VulnersClient:
         if self.cache is not None and not self.no_cache:
             cached = self.cache.get("vulners", cache_key)
             if isinstance(cached, list):
-                return SourceResult(candidates=[dict_to_candidate(item) for item in cached])
+                try:
+                    return SourceResult(candidates=[dict_to_candidate(item) for item in cached])
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    pass
 
         warnings: list[str] = []
         client = self._http_client
@@ -65,27 +75,37 @@ class VulnersClient:
                         "type": "software",
                         "apiKey": self.api_key,
                     },
-                    headers={"Accept": "application/json"},
+                    headers={
+                        "Accept": "application/json",
+                        "X-Api-Key": self.api_key,
+                    },
                 )
             except httpx.HTTPError as exc:
-                return SourceResult(warnings=[f"Vulners błąd sieciowy: {exc}"])
+                warnings.append(f"Vulners błąd sieciowy: {exc}")
+                return SourceResult(warnings=warnings)
 
             if resp.status_code != 200:
-                return SourceResult(warnings=[f"Vulners API zwrócił HTTP {resp.status_code}."])
+                warnings.append(f"Vulners API zwrócił HTTP {resp.status_code}.")
+                return SourceResult(warnings=warnings)
 
             try:
                 payload = resp.json()
             except ValueError:
-                return SourceResult(warnings=["Vulners zwrócił niepoprawny JSON."])
+                warnings.append("Vulners zwrócił niepoprawny JSON.")
+                return SourceResult(warnings=warnings)
         finally:
             if own_client and client is not None:
                 await client.aclose()
 
-        if str(payload.get("result") or "").upper() != "OK":
-            return SourceResult(warnings=["Vulners API zwrócił status błędu."])
+        if not isinstance(payload, dict) or str(payload.get("result") or "").upper() != "OK":
+            warnings.append("Vulners API zwrócił status błędu.")
+            return SourceResult(warnings=warnings)
 
         candidates: list[VulnCandidate] = []
-        items = (payload.get("data") or {}).get("search") or []
+        data_section = payload.get("data")
+        items = data_section.get("search") if isinstance(data_section, dict) else []
+        if not isinstance(items, list):
+            items = []
         for entry in items:
             if not isinstance(entry, dict):
                 continue
@@ -111,17 +131,26 @@ class VulnersClient:
 
             cvss_obj = src.get("cvss") or {}
             score_raw = cvss_obj.get("score") if isinstance(cvss_obj, dict) else None
-            cvss_score = float(score_raw) if score_raw is not None else None
+            cvss_score: float | None = None
+            if score_raw is not None:
+                try:
+                    cvss_score = float(score_raw)
+                except (TypeError, ValueError):
+                    cvss_score = None
 
             exploits: list[ExploitRef] = []
             if bullet_type in {"exploitdb", "exploit", "metasploit", "packetstorm"}:
                 exp_source = "metasploit" if bullet_type == "metasploit" else (
                     "exploit-db" if bullet_type == "exploitdb" else bullet_type
                 )
+                exploit_id = bullet_id
+                edb_match = _EDB_PREFIX_RE.match(bullet_id)
+                if edb_match:
+                    exploit_id = edb_match.group(1)
                 exploits.append(
                     ExploitRef(
                         source=exp_source,
-                        exploit_id=bullet_id,
+                        exploit_id=exploit_id,
                         title=title or bullet_id,
                         url=href,
                         exploit_type="remote",
@@ -138,7 +167,7 @@ class VulnersClient:
                         published=str(src.get("published") or ""),
                         sources={"vulners"},
                         references=[href] if href else [],
-                        exploits=list(exploits),
+                        exploits=[replace(e) for e in exploits],
                     )
                 )
 

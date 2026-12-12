@@ -18,6 +18,10 @@ from cve_search.sources.base import (
 )
 
 
+NVD_RESULTS_PER_PAGE = 100
+NVD_MAX_PAGES = 3
+
+
 class _SlidingWindowRateLimiter:
     """Async sliding-window rate limiter enforcing max N requests per period."""
 
@@ -86,6 +90,14 @@ class NvdClient:
                         params=params,
                         headers=self._headers(),
                     )
+                except httpx.TimeoutException as exc:
+                    if attempt < len(self.retry_delays):
+                        delay = self.retry_delays[attempt]
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        continue
+                    warnings.append(f"NVD błąd sieciowy: {exc}")
+                    return None
                 except httpx.HTTPError as exc:
                     warnings.append(f"NVD błąd sieciowy: {exc}")
                     return None
@@ -98,7 +110,12 @@ class NvdClient:
                         warnings.append("NVD zwrócił niepoprawny JSON.")
                         return None
 
-                if resp.status_code in (429, 403) and attempt < len(self.retry_delays):
+                if resp.status_code == 404 and "cpeName" in params:
+                    return {"vulnerabilities": [], "totalResults": 0}
+
+                if (
+                    resp.status_code in (429, 403) or 500 <= resp.status_code < 600
+                ) and attempt < len(self.retry_delays):
                     delay = self.retry_delays[attempt]
                     if delay > 0:
                         await asyncio.sleep(delay)
@@ -123,25 +140,66 @@ class NvdClient:
         if self.cache is not None and not self.no_cache:
             cached = self.cache.get(namespace, cache_key)
             if isinstance(cached, list):
-                return [dict_to_candidate(item) for item in cached]
+                try:
+                    return [dict_to_candidate(item) for item in cached]
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    pass
 
         if offline:
             return []
 
-        payload = await self._request_json(params, warnings)
-        if not payload:
+        page_size = int(params.get("resultsPerPage") or NVD_RESULTS_PER_PAGE)
+        start_index = 0
+        candidates: list[VulnCandidate] = []
+        any_success = False
+        completed = True
+
+        for page in range(NVD_MAX_PAGES):
+            page_params = dict(params)
+            if start_index > 0:
+                page_params["startIndex"] = start_index
+
+            payload = await self._request_json(page_params, warnings)
+            if not payload:
+                if page > 0:
+                    completed = False
+                break
+            any_success = True
+
+            vulns = payload.get("vulnerabilities") or []
+            if not isinstance(vulns, list):
+                break
+            for entry in vulns:
+                if not isinstance(entry, dict):
+                    continue
+                cve_obj = entry.get("cve")
+                parsed = parse_nvd_cve_item(cve_obj, source_name="nvd")
+                if parsed is not None:
+                    candidates.append(parsed)
+
+            if "cveId" in params:
+                break
+
+            try:
+                total_results = int(payload.get("totalResults") or 0)
+            except (TypeError, ValueError):
+                total_results = 0
+
+            try:
+                returned_per_page = int(payload.get("resultsPerPage") or 0)
+            except (TypeError, ValueError):
+                returned_per_page = 0
+
+            step = returned_per_page if returned_per_page > 0 else (len(vulns) or page_size)
+            start_index += step
+
+            if not vulns or total_results <= start_index:
+                break
+
+        if not any_success:
             return []
 
-        candidates: list[VulnCandidate] = []
-        for entry in payload.get("vulnerabilities") or []:
-            if not isinstance(entry, dict):
-                continue
-            cve_obj = entry.get("cve")
-            parsed = parse_nvd_cve_item(cve_obj, source_name="nvd")
-            if parsed is not None:
-                candidates.append(parsed)
-
-        if self.cache is not None and not self.no_cache:
+        if completed and self.cache is not None and not self.no_cache:
             self.cache.set(namespace, cache_key, [candidate_to_dict(c) for c in candidates])
 
         return candidates
@@ -172,7 +230,7 @@ class NvdClient:
                     exact_res = await self._query_cached(
                         "nvd_cpe",
                         f"cpeName:{cpe23}",
-                        {"cpeName": cpe23, "resultsPerPage": 40},
+                        {"cpeName": cpe23, "resultsPerPage": NVD_RESULTS_PER_PAGE},
                         offline=offline,
                         warnings=warnings,
                     )
@@ -181,7 +239,7 @@ class NvdClient:
                         vm_res = await self._query_cached(
                             "nvd_cpe",
                             f"virtualMatchString:{cpe23}",
-                            {"virtualMatchString": cpe23, "resultsPerPage": 40},
+                            {"virtualMatchString": cpe23, "resultsPerPage": NVD_RESULTS_PER_PAGE},
                             offline=offline,
                             warnings=warnings,
                         )
@@ -190,7 +248,7 @@ class NvdClient:
                     vm_res = await self._query_cached(
                         "nvd_cpe",
                         f"virtualMatchString:{cpe23}",
-                        {"virtualMatchString": cpe23, "resultsPerPage": 40},
+                        {"virtualMatchString": cpe23, "resultsPerPage": NVD_RESULTS_PER_PAGE},
                         offline=offline,
                         warnings=warnings,
                     )
@@ -202,7 +260,7 @@ class NvdClient:
                 kw_res = await self._query_cached(
                     "nvd_kw",
                     kw.lower(),
-                    {"keywordSearch": kw, "resultsPerPage": 40},
+                    {"keywordSearch": kw, "resultsPerPage": NVD_RESULTS_PER_PAGE},
                     offline=offline,
                     warnings=warnings,
                 )
