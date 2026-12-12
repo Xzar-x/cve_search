@@ -272,3 +272,294 @@ async def test_phase2_github_poc_concurrent_when_token_set(test_config: AppConfi
     assert max_in_flight > 1
     assert max_in_flight <= 3
     assert all(c.poc_repos for c in cands)
+
+
+async def test_min_cvss_keeps_exploit_candidates_without_cvss_and_fetches_nvd_when_online(
+    test_config: AppConfig,
+) -> None:
+    edb_only = VulnCandidate(
+        vuln_id="CVE-2024-7777",
+        title="nginx 1.24.0 - Remote Code Execution",
+        description="nginx 1.24.0 - Remote Code Execution",
+        cvss_score=None,
+        sources={"searchsploit"},
+        exploits=[
+            ExploitRef(
+                source="exploit-db",
+                exploit_id="59999",
+                title="nginx 1.24.0 - Remote Code Execution",
+                exploit_type="remote",
+            )
+        ],
+    )
+    no_cvss_no_exploit = VulnCandidate(
+        vuln_id="CVE-2024-7778",
+        description="Unknown impact in nginx 1.24.0.",
+        cvss_score=None,
+        sources={"circl"},
+        version_ranges=[VersionRange(exact_versions=["1.24.0"], vendor="f5", product="nginx")],
+    )
+    low_cvss = VulnCandidate(
+        vuln_id="CVE-2024-7779",
+        description="Low severity bug.",
+        cvss_score=3.1,
+        sources={"nvd"},
+        version_ranges=[VersionRange(exact_versions=["1.24.0"], vendor="f5", product="nginx")],
+    )
+
+    nvd_mock = AsyncMock()
+    nvd_mock.search_service = AsyncMock(return_value=SourceResult(candidates=[low_cvss]))
+    nvd_mock.fetch_cve = AsyncMock(return_value=(None, []))
+    circl_mock = AsyncMock()
+    circl_mock.search_service = AsyncMock(return_value=SourceResult(candidates=[no_cvss_no_exploit]))
+    vulners_mock = AsyncMock()
+    vulners_mock.search_service = AsyncMock(return_value=SourceResult())
+    kev_mock = AsyncMock()
+    kev_mock.get_kev_map = AsyncMock(return_value=({}, []))
+    edb_mock = AsyncMock()
+    edb_mock.search_service = AsyncMock(return_value=SourceResult(candidates=[edb_only]))
+    edb_mock.search_by_cve = AsyncMock(return_value=([], []))
+    gh_mock = AsyncMock()
+    gh_mock.token = None
+    gh_mock.search_poc = AsyncMock(return_value=([], None))
+
+    target = ServiceTarget(
+        host="10.10.10.10",
+        port=80,
+        protocol="tcp",
+        state="open",
+        service_name="http",
+        raw_product="nginx",
+        raw_version="1.24.0",
+    )
+
+    # Offline: edb_only has cvss_score=None but has exploits -> kept under min_cvss=7.0
+    async with CveAggregator(
+        config=test_config,
+        searchsploit=edb_mock,
+        nvd=nvd_mock,
+        circl=circl_mock,
+        kev=kev_mock,
+        github_poc=gh_mock,
+        vulners=vulners_mock,
+    ) as agg:
+        rep_offline = await agg.analyze_target(
+            target, ScanOptions(top_n=5, min_cvss=7.0, offline=True)
+        )
+    assert [f.candidate.vuln_id for f in rep_offline.findings] == ["CVE-2024-7777"]
+    assert rep_offline.findings[0].candidate.cvss_score is None
+    nvd_mock.fetch_cve.assert_not_awaited()
+
+    # Online: Phase 2 enriches Exploit-DB-only CVE with real CVSS from NVD
+    edb_only_online = VulnCandidate(
+        vuln_id="CVE-2024-7777",
+        title="nginx 1.24.0 - Remote Code Execution",
+        description="nginx 1.24.0 - Remote Code Execution",
+        cvss_score=None,
+        sources={"searchsploit"},
+        exploits=[
+            ExploitRef(
+                source="exploit-db",
+                exploit_id="59999",
+                title="nginx 1.24.0 - Remote Code Execution",
+                exploit_type="remote",
+            )
+        ],
+    )
+    edb_mock.search_service = AsyncMock(return_value=SourceResult(candidates=[edb_only_online]))
+    nvd_mock.fetch_cve = AsyncMock(
+        return_value=(
+            VulnCandidate(
+                vuln_id="CVE-2024-7777",
+                description="Full NVD description for RCE.",
+                cvss_score=9.8,
+                cvss_severity="CRITICAL",
+                sources={"nvd"},
+            ),
+            [],
+        )
+    )
+    async with CveAggregator(
+        config=test_config,
+        searchsploit=edb_mock,
+        nvd=nvd_mock,
+        circl=circl_mock,
+        kev=kev_mock,
+        github_poc=gh_mock,
+        vulners=vulners_mock,
+    ) as agg:
+        rep_online = await agg.analyze_target(
+            target, ScanOptions(top_n=5, min_cvss=7.0, offline=False)
+        )
+    assert [f.candidate.vuln_id for f in rep_online.findings] == ["CVE-2024-7777"]
+    assert rep_online.findings[0].candidate.cvss_score == 9.8
+    nvd_mock.fetch_cve.assert_awaited_once_with("CVE-2024-7777", offline=False)
+
+
+async def test_analyze_targets_parallel_bounded_and_preserves_order(test_config: AppConfig) -> None:
+    in_flight = 0
+    max_in_flight = 0
+
+    async def _slow_search(target: ServiceTarget, offline: bool = False) -> SourceResult:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        # Earlier ports sleep longer so unordered gather would flip output order
+        await asyncio.sleep(0.01 * (8 - (target.port % 8)))
+        in_flight -= 1
+        return SourceResult(
+            candidates=[
+                VulnCandidate(
+                    vuln_id=f"CVE-2024-{target.port:04d}",
+                    description="Remote code execution.",
+                    cvss_score=9.0,
+                    sources={"nvd"},
+                    version_ranges=[
+                        VersionRange(
+                            exact_versions=[target.clean_version],
+                            vendor=target.canonical_vendor or None,
+                            product=target.canonical_product or None,
+                        )
+                    ],
+                )
+            ]
+        )
+
+    nvd_mock = AsyncMock()
+    nvd_mock.search_service = _slow_search
+    circl_mock = AsyncMock()
+    circl_mock.search_service = AsyncMock(return_value=SourceResult())
+    vulners_mock = AsyncMock()
+    vulners_mock.search_service = AsyncMock(return_value=SourceResult())
+    kev_mock = AsyncMock()
+    kev_mock.get_kev_map = AsyncMock(return_value=({}, ["KEV cached notice"]))
+    edb_mock = AsyncMock()
+    edb_mock.search_service = AsyncMock(return_value=SourceResult())
+    edb_mock.search_by_cve = AsyncMock(return_value=([], []))
+    gh_mock = AsyncMock()
+    gh_mock.token = None
+    gh_mock.search_poc = AsyncMock(return_value=([], None))
+
+    targets = [
+        ServiceTarget(
+            host="10.10.10.10",
+            port=8000 + i,
+            protocol="tcp",
+            state="open",
+            service_name="http",
+            raw_product="nginx",
+            raw_version="1.24.0",
+        )
+        for i in range(6)
+    ]
+
+    async with CveAggregator(
+        config=test_config,
+        searchsploit=edb_mock,
+        nvd=nvd_mock,
+        circl=circl_mock,
+        kev=kev_mock,
+        github_poc=gh_mock,
+        vulners=vulners_mock,
+    ) as agg:
+        reports = await agg.analyze_targets(targets, ScanOptions(offline=True))
+
+    assert [r.target.port for r in reports] == [8000 + i for i in range(6)]
+    assert max_in_flight > 1
+    assert max_in_flight <= 4
+    assert "KEV cached notice" in reports[0].warnings
+    kev_mock.get_kev_map.assert_awaited_once()
+
+
+async def test_phase2_search_by_cve_and_search_service_warnings_preserved(
+    test_config: AppConfig,
+) -> None:
+    nvd_mock = AsyncMock()
+    nvd_mock.search_service = AsyncMock(
+        return_value=SourceResult(
+            candidates=[
+                VulnCandidate(
+                    vuln_id="CVE-2024-8888",
+                    description="Remote code execution in nginx.",
+                    cvss_score=9.8,
+                    sources={"nvd"},
+                    version_ranges=[VersionRange(exact_versions=["1.24.0"], vendor="f5", product="nginx")],
+                )
+            ]
+        )
+    )
+    circl_mock = AsyncMock()
+    circl_mock.search_service = AsyncMock(return_value=SourceResult())
+    vulners_mock = AsyncMock()
+    vulners_mock.search_service = AsyncMock(return_value=SourceResult())
+    kev_mock = AsyncMock()
+    kev_mock.get_kev_map = AsyncMock(return_value=({}, []))
+
+    seen_targets: list[ServiceTarget | None] = []
+
+    async def _edb_search_service(product: str, version: str, target: ServiceTarget | None = None) -> SourceResult:
+        seen_targets.append(target)
+        return SourceResult(candidates=[], warnings=["SearchSploit phase-1 warning"])
+
+    edb_mock = AsyncMock()
+    edb_mock.search_service = _edb_search_service
+    edb_mock.search_by_cve = AsyncMock(
+        return_value=(
+            [
+                ExploitRef(
+                    source="exploit-db",
+                    exploit_id="60001",
+                    title="nginx 1.24.0 - RCE",
+                    exploit_type="remote",
+                )
+            ],
+            ["SearchSploit phase-2 warning"],
+        )
+    )
+    gh_mock = AsyncMock()
+    gh_mock.token = None
+    gh_mock.search_poc = AsyncMock(return_value=([], None))
+
+    target = ServiceTarget(
+        host="10.10.10.10",
+        port=80,
+        protocol="tcp",
+        state="open",
+        service_name="http",
+        raw_product="nginx",
+        raw_version="1.24.0-1ubuntu1",
+    )
+
+    async with CveAggregator(
+        config=test_config,
+        searchsploit=edb_mock,
+        nvd=nvd_mock,
+        circl=circl_mock,
+        kev=kev_mock,
+        github_poc=gh_mock,
+        vulners=vulners_mock,
+    ) as agg:
+        rep = await agg.analyze_target(target, ScanOptions(offline=True))
+
+    assert seen_targets == [target]
+    assert "SearchSploit phase-1 warning" in rep.warnings
+    assert "SearchSploit phase-2 warning" in rep.warnings
+    assert len(rep.findings) == 1
+    assert len(rep.findings[0].candidate.exploits) == 1
+    assert "uwaga: backport (Ubuntu)" in rep.findings[0].score_breakdown
+
+
+async def test_shared_http_client_injected_and_closed_via_context_manager(
+    test_config: AppConfig,
+) -> None:
+    async with CveAggregator(config=test_config) as agg:
+        shared = agg._http_client
+        assert shared is not None
+        assert shared.is_closed is False
+        assert agg.nvd._http_client is shared
+        assert agg.circl._http_client is shared
+        assert agg.kev._http_client is shared
+        assert agg.github_poc._http_client is shared
+        assert agg.vulners._http_client is shared
+
+    assert shared.is_closed is True

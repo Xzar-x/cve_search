@@ -291,9 +291,6 @@ def evaluate_candidate_version(
         return VersionMatchStatus.UNVERIFIED, "Brak wersji usługi z Nmap"
 
     relevant_ranges = [vr for vr in candidate.version_ranges if _is_relevant_range(vr, target)]
-    if not relevant_ranges and candidate.version_ranges:
-        # Ranges exist only for unrelated products
-        relevant_ranges = []
 
     best_status: VersionMatchStatus | None = None
     best_detail = ""

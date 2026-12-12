@@ -59,6 +59,34 @@ _OPENSSH_PATCH_RE = re.compile(r"^(\d+(?:\.\d+)*)(p\d+)$", re.IGNORECASE)
 _CVE_ID_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
 _QUERY_SPLIT_RE = re.compile(r"^(.*?)(?:\s+|/)(v?\d+(?:\.\d+)*(?:.*)?)$")
 
+_DISTRO_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("Ubuntu", re.compile(r"ubuntu", re.IGNORECASE)),
+    ("Debian", re.compile(r"debian|(?:^|[\s.+\-_])deb\d+", re.IGNORECASE)),
+    ("AlmaLinux", re.compile(r"almalinux|\balma\d*\b", re.IGNORECASE)),
+    ("Rocky", re.compile(r"\brocky\b|rockylinux", re.IGNORECASE)),
+    ("CentOS", re.compile(r"\bcentos\b", re.IGNORECASE)),
+    (
+        "RHEL",
+        re.compile(
+            r"\brhel\b|red\s*hat|(?:^|[\s.+\-_])el(?:[6-9]|1[0-9])(?:[._\-\s]|$)",
+            re.IGNORECASE,
+        ),
+    ),
+    ("SUSE", re.compile(r"\b(?:open)?suse\b|\bsles\b", re.IGNORECASE)),
+    ("Alpine", re.compile(r"\balpine\b", re.IGNORECASE)),
+]
+
+
+def detect_distro_backport(raw_version: str, extrainfo: str = "") -> str:
+    """Detect Linux distribution packaging indicators that may backport security fixes."""
+    combined = f"{raw_version} {extrainfo}".strip()
+    if not combined:
+        return ""
+    for label, pattern in _DISTRO_PATTERNS:
+        if pattern.search(combined):
+            return label
+    return ""
+
 
 def is_cve_id(query: str) -> str | None:
     """Return canonical uppercase CVE ID if query matches CVE-YYYY-NNNN+, else None."""
@@ -187,6 +215,10 @@ def normalize_service(target: ServiceTarget) -> ServiceTarget:
                 if clean_ver:
                     break
     target.clean_version = clean_ver
+
+    detected_distro = detect_distro_backport(target.raw_version, target.extrainfo)
+    if detected_distro:
+        target.distro_backport = detected_distro
 
     aliases: list[tuple[str, str]] = []
     seen_aliases: set[tuple[str, str]] = set()

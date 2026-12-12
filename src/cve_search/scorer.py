@@ -16,7 +16,7 @@ CTF_HIGH_VALUE_PATTERNS: list[tuple[str, re.Pattern[str], float]] = [
     (
         "Pre-Auth",
         re.compile(
-            r"unauthenticated|without authentication|pre-auth|prior to authentication|anonymous",
+            r"unauthenticated|without authentication|pre-auth|prior to authentication",
             re.IGNORECASE,
         ),
         15.0,
@@ -32,7 +32,7 @@ CTF_HIGH_VALUE_PATTERNS: list[tuple[str, re.Pattern[str], float]] = [
     (
         "PrivEsc",
         re.compile(
-            r"privilege escalation|local privilege|gain.*root|elevate privileges",
+            r"privilege escalation|local privilege|\bgain(?:\s+\w+){0,4}?\s+root\b|elevate privileges",
             re.IGNORECASE,
         ),
         20.0,
@@ -88,6 +88,12 @@ _BOILERPLATE_PREFIX_RE = re.compile(
 
 _CTF_CATEGORY_CAP = 55.0
 
+_METASPLOIT_URL_RE = re.compile(
+    r"^(?:https?://)?(?:(?:www\.)?rapid7\.com/db/modules|"
+    r"(?:www\.)?(?:github\.com|raw\.githubusercontent\.com)/rapid7/metasploit-framework/(?:.*/)?modules/)",
+    re.IGNORECASE,
+)
+
 
 def _build_short_reason(candidate: VulnCandidate, max_len: int = 90) -> str:
     """Create a concise one-line summary (<= 90 chars) from title or description."""
@@ -111,11 +117,10 @@ def _has_metasploit(candidate: VulnCandidate) -> bool:
     if candidate.raw_metadata.get("has_metasploit"):
         return True
     for exp in candidate.exploits:
-        if exp.source == "metasploit" or "metasploit" in exp.title.lower():
+        if exp.source == "metasploit" or "(metasploit)" in exp.title.lower():
             return True
     for ref in candidate.references:
-        ref_lower = ref.lower()
-        if "metasploit" in ref_lower or "rapid7.com/db/modules" in ref_lower:
+        if _METASPLOIT_URL_RE.search(ref.strip()):
             return True
     return False
 
@@ -123,6 +128,7 @@ def _has_metasploit(candidate: VulnCandidate) -> bool:
 def score_candidate(
     candidate: VulnCandidate,
     has_target_version: bool = True,
+    distro_backport: str = "",
 ) -> ScoredFinding:
     """Compute CTF usefulness score, category tags, and score breakdown for a candidate."""
     exploit_titles = " ".join(e.title for e in candidate.exploits)
@@ -235,6 +241,9 @@ def score_candidate(
         score -= 45.0
         breakdown.append("-45.0 DoS-only penalty")
         tags.append("DoS ONLY")
+
+    if distro_backport:
+        breakdown.append(f"uwaga: backport ({distro_backport})")
 
     return ScoredFinding(
         candidate=candidate,

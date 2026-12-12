@@ -68,6 +68,7 @@ class ServiceTarget:
     canonical_product: str = ""
     vendor_aliases: list[tuple[str, str]] = field(default_factory=list)
     clean_version: str = ""
+    distro_backport: str = ""
     cpe_candidates: list[CpeComponents] = field(default_factory=list)
 
     @property

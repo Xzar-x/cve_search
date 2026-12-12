@@ -1,7 +1,10 @@
 """Two-phase vulnerability aggregator, deduplicator, and pipeline orchestrator."""
 
 import asyncio
+import inspect
 from typing import Any
+
+import httpx
 
 from cve_search.cache import SqliteCache
 from cve_search.config import AppConfig
@@ -132,10 +135,20 @@ def _merge_exploits(candidate: VulnCandidate, new_exploits: list[ExploitRef]) ->
         if (exp.source, exp.exploit_id) not in existing_keys:
             existing_keys.add((exp.source, exp.exploit_id))
             candidate.exploits.append(exp)
-        if "metasploit" in exp.title.lower() or exp.source == "metasploit":
+        if "(metasploit)" in exp.title.lower() or exp.source == "metasploit":
             candidate.raw_metadata["has_metasploit"] = True
     if new_exploits:
         candidate.sources.add("searchsploit")
+
+
+def _unpack_searchsploit_cve_result(res: Any) -> tuple[list[ExploitRef], list[str]]:
+    """Normalize SearchSploitClient.search_by_cve output to (exploits, warnings)."""
+    if isinstance(res, tuple) and len(res) == 2:
+        exploits, warns = res
+        return list(exploits or []), list(warns or [])
+    if isinstance(res, list):
+        return list(res), []
+    return [], []
 
 
 def _merge_pocs(candidate: VulnCandidate, new_pocs: list[PoCRepo]) -> None:
@@ -160,10 +173,13 @@ class CveAggregator:
         kev: CisaKevClient | None = None,
         github_poc: GithubPocClient | None = None,
         vulners: VulnersClient | None = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.config = config
         self.cache = cache
         self.no_cache = no_cache
+        self._owns_http_client = http_client is None
+        self._http_client = http_client or httpx.AsyncClient(timeout=config.http_timeout)
         self.searchsploit = searchsploit or SearchSploitClient(
             timeout=config.searchsploit_timeout,
             cache=cache,
@@ -174,29 +190,64 @@ class CveAggregator:
             timeout=config.http_timeout,
             cache=cache,
             no_cache=no_cache,
+            http_client=self._http_client,
         )
         self.circl = circl or CirclClient(
             timeout=config.http_timeout,
             cache=cache,
             no_cache=no_cache,
+            http_client=self._http_client,
         )
         self.kev = kev or CisaKevClient(
             timeout=config.http_timeout,
             cache=cache,
             no_cache=no_cache,
+            http_client=self._http_client,
         )
         self.github_poc = github_poc or GithubPocClient(
             token=config.github_token,
             timeout=config.http_timeout,
             cache=cache,
             no_cache=no_cache,
+            http_client=self._http_client,
         )
         self.vulners = vulners or VulnersClient(
             api_key=config.vulners_api_key,
             timeout=config.http_timeout,
             cache=cache,
             no_cache=no_cache,
+            http_client=self._http_client,
         )
+
+    async def aclose(self) -> None:
+        """Close the shared httpx.AsyncClient if owned by this aggregator."""
+        if self._owns_http_client and self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+
+    async def __aenter__(self) -> "CveAggregator":
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()
+
+    async def _call_searchsploit_service(
+        self,
+        product: str,
+        version: str,
+        target: ServiceTarget,
+    ) -> SourceResult | list[VulnCandidate]:
+        fn = self.searchsploit.search_service
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_target = "target" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_target = True
+        if accepts_target:
+            return await fn(product, version, target=target)
+        return await fn(product, version)
 
     async def _enrich_phase2(
         self,
@@ -204,7 +255,7 @@ class CveAggregator:
         options: ScanOptions,
         warnings: list[str],
     ) -> None:
-        """Enrich top candidates with searchsploit --cve and GitHub PoC lookups."""
+        """Enrich top candidates with searchsploit --cve, NVD CVSS fallback, and GitHub PoCs."""
         cve_candidates = [c for c in ranked_candidates if c.vuln_id.startswith("CVE-")]
 
         edb_targets = cve_candidates[: max(0, options.searchsploit_cve_top)]
@@ -216,8 +267,35 @@ class CveAggregator:
             for cand, res in zip(edb_targets, edb_results):
                 if isinstance(res, Exception):
                     warnings.append(f"SearchSploit --cve błąd dla {cand.vuln_id}: {res}")
-                elif res:
-                    _merge_exploits(cand, res)
+                else:
+                    exploits, edb_warns = _unpack_searchsploit_cve_result(res)
+                    if edb_warns:
+                        warnings.extend(edb_warns)
+                    if exploits:
+                        _merge_exploits(cand, exploits)
+
+        if not options.offline:
+            cvss_missing = [
+                cand
+                for cand in cve_candidates[: max(3, options.github_top)]
+                if cand.cvss_score is None
+                and "nvd" not in cand.sources
+                and ("searchsploit" in cand.sources or bool(cand.exploits))
+            ][:3]
+            if cvss_missing:
+                nvd_results = await asyncio.gather(
+                    *(self.nvd.fetch_cve(c.vuln_id, offline=False) for c in cvss_missing),
+                    return_exceptions=True,
+                )
+                for cand, res in zip(cvss_missing, nvd_results):
+                    if isinstance(res, Exception):
+                        warnings.append(f"NVD fetch_cve błąd dla {cand.vuln_id}: {res}")
+                    elif isinstance(res, tuple) and len(res) == 2:
+                        nvd_cand, nvd_warns = res
+                        if isinstance(nvd_warns, list):
+                            warnings.extend(nvd_warns)
+                        if isinstance(nvd_cand, VulnCandidate):
+                            _merge_two_candidates(cand, nvd_cand)
 
         if not options.offline and options.github_top > 0:
             gh_targets = cve_candidates[: options.github_top]
@@ -262,7 +340,13 @@ class CveAggregator:
             filtered = [
                 f
                 for f in filtered
-                if f.candidate.cvss_score is not None and f.candidate.cvss_score >= options.min_cvss
+                if (
+                    (f.candidate.cvss_score is not None and f.candidate.cvss_score >= options.min_cvss)
+                    or (
+                        f.candidate.cvss_score is None
+                        and (bool(f.candidate.exploits) or bool(f.candidate.poc_repos))
+                    )
+                )
             ]
 
         if options.only_exploits:
@@ -312,7 +396,7 @@ class CveAggregator:
             return loaded
 
         results = await asyncio.gather(
-            self.searchsploit.search_service(edb_product, target.clean_version),
+            self._call_searchsploit_service(edb_product, target.clean_version, target),
             self.nvd.search_service(target, offline=options.offline),
             self.circl.search_service(target, offline=options.offline),
             self.vulners.search_service(target, offline=options.offline),
@@ -325,9 +409,14 @@ class CveAggregator:
 
         if isinstance(edb_res, Exception):
             warnings.append(f"SearchSploit błąd: {edb_res}")
-        else:
+        elif isinstance(edb_res, SourceResult):
+            raw_candidates.extend(edb_res.candidates)
+            warnings.extend(edb_res.warnings)
+        elif isinstance(edb_res, list):
             raw_candidates.extend(edb_res)
-            warnings.extend(self.searchsploit.last_warnings)
+            last_warns = getattr(self.searchsploit, "last_warnings", None)
+            if isinstance(last_warns, list):
+                warnings.extend(last_warns)
 
         for label, src_res in (("NVD", nvd_res), ("CIRCL", circl_res), ("Vulners", vulners_res)):
             if isinstance(src_res, Exception):
@@ -354,15 +443,20 @@ class CveAggregator:
         total_evaluated = len(merged)
 
         # Pre-score before Phase 2
-        pre_scored = [score_candidate(c, has_target_version=has_ver) for c in surviving]
+        pre_scored = [
+            score_candidate(c, has_target_version=has_ver, distro_backport=target.distro_backport)
+            for c in surviving
+        ]
         pre_scored.sort(key=lambda f: f.score, reverse=True)
 
         await self._enrich_phase2([f.candidate for f in pre_scored], options, warnings)
 
-        # Re-evaluate version status if Phase 2 added SearchSploit titles to an UNVERIFIED candidate
+        # Re-evaluate version status if Phase 2 added SearchSploit titles or NVD version ranges
         filtered_surviving: list[VulnCandidate] = []
         for cand in surviving:
-            if cand.version_match == VersionMatchStatus.UNVERIFIED and cand.exploits:
+            if cand.version_match == VersionMatchStatus.UNVERIFIED and (
+                cand.exploits or cand.version_ranges
+            ):
                 status, detail = evaluate_candidate_version(cand, target)
                 cand.version_match = status
                 cand.version_match_detail = detail
@@ -371,7 +465,10 @@ class CveAggregator:
             filtered_surviving.append(cand)
         surviving = filtered_surviving
 
-        final_scored = [score_candidate(c, has_target_version=has_ver) for c in surviving]
+        final_scored = [
+            score_candidate(c, has_target_version=has_ver, distro_backport=target.distro_backport)
+            for c in surviving
+        ]
         top_findings, reason = self._filter_and_slice(final_scored, options)
 
         return PortReport(
@@ -387,14 +484,19 @@ class CveAggregator:
         targets: list[ServiceTarget],
         options: ScanOptions,
     ) -> list[PortReport]:
-        """Analyze a list of ServiceTargets sharing a single CISA KEV catalog fetch."""
+        """Analyze ServiceTargets concurrently (bounded by semaphore) sharing one KEV fetch."""
+        if not targets:
+            return []
         kev_map, kev_warnings = await self.kev.get_kev_map(offline=options.offline)
-        reports: list[PortReport] = []
-        for idx, target in enumerate(targets):
-            report = await self.analyze_target(target, options, kev_map=kev_map)
-            if idx == 0 and kev_warnings:
-                report.warnings = list(dict.fromkeys([*kev_warnings, *report.warnings]))
-            reports.append(report)
+        sem = asyncio.Semaphore(4)
+
+        async def _run_one(target: ServiceTarget) -> PortReport:
+            async with sem:
+                return await self.analyze_target(target, options, kev_map=kev_map)
+
+        reports = list(await asyncio.gather(*(_run_one(t) for t in targets)))
+        if reports and kev_warnings:
+            reports[0].warnings = list(dict.fromkeys([*kev_warnings, *reports[0].warnings]))
         return reports
 
     async def lookup_cve_id(
@@ -446,11 +548,15 @@ class CveAggregator:
             warnings.append(f"CIRCL błąd: {circl_res}")
 
         edb_exploits: list[ExploitRef] = []
-        if isinstance(edb_res, list):
-            edb_exploits = edb_res
-        elif isinstance(edb_res, Exception):
+        if isinstance(edb_res, Exception):
             warnings.append(f"SearchSploit błąd: {edb_res}")
-        warnings.extend(self.searchsploit.last_warnings)
+        else:
+            edb_exploits, edb_warns = _unpack_searchsploit_cve_result(edb_res)
+            warnings.extend(edb_warns)
+            if isinstance(edb_res, list):
+                last_warns = getattr(self.searchsploit, "last_warnings", None)
+                if isinstance(last_warns, list):
+                    warnings.extend(last_warns)
 
         kev_map: dict[str, dict[str, Any]] = {}
         if isinstance(kev_res, tuple):

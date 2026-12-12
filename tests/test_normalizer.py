@@ -15,15 +15,25 @@ from cve_search.normalizer import (
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
+        ("8.2p1", "8.2p1"),
         ("8.2p1 Ubuntu 4ubuntu0.5", "8.2p1"),
         ("9.6p1 Debian 3+deb12u1", "9.6p1"),
+        ("2.4.49", "2.4.49"),
         ("2.4.49 (Unix)", "2.4.49"),
         ("1.24.0-1ubuntu1", "1.24.0"),
         ("5.5.68-MariaDB", "5.5.68"),
+        ("10.11.6-MariaDB-0+deb12u1", "10.11.6"),
         ("7.4.33-1+deb11u4", "7.4.33"),
         ("3.0.11 (Ubuntu)", "3.0.11"),
+        ("2.4.57-5.el9", "2.4.57"),
+        ("1.24.0-1.el9_3", "1.24.0"),
+        ("8.7p1-38.el9", "8.7p1"),
+        ("2.0.0-alpha1", "2.0.0-alpha1"),
+        ("2.0.0-beta2", "2.0.0-beta2"),
         ("2.0.0-rc1", "2.0.0-rc1"),
+        ("1.1.1k", "1.1.1k"),
         ("v1.1.1k", "1.1.1k"),
+        ("1.1.1k-fips", "1.1.1k"),
         ("", ""),
     ],
 )
@@ -109,3 +119,41 @@ def test_normalize_preserves_part_o_for_kernel_cpe() -> None:
     )
     normalize_service(target)
     assert any(c.part == "o" and c.to_cpe23().startswith("cpe:2.3:o:linux:linux_kernel:5.15.0:") for c in target.cpe_candidates)
+
+
+@pytest.mark.parametrize(
+    ("raw_version", "extrainfo", "expected_distro"),
+    [
+        ("8.2p1 Ubuntu 4ubuntu0.5", "Ubuntu Linux; protocol 2.0", "Ubuntu"),
+        ("1.24.0-1ubuntu1", "", "Ubuntu"),
+        ("9.6p1 Debian 3+deb12u1", "", "Debian"),
+        ("7.4.33-1+deb11u4", "", "Debian"),
+        ("2.4.57-5.el9", "", "RHEL"),
+        ("2.4.37-51.el8", "", "RHEL"),
+        ("8.0p1", "RHEL 8", "RHEL"),
+        ("2.4.6", "CentOS", "CentOS"),
+        ("8.7p1", "Rocky Linux 9", "Rocky"),
+        ("8.7p1", "AlmaLinux 9", "AlmaLinux"),
+        ("1.21.5", "openSUSE Leap 15.5", "SUSE"),
+        ("1.24.0", "Alpine Linux", "Alpine"),
+        ("2.4.49", "Unix", ""),
+        ("1.24.0", "", ""),
+    ],
+)
+def test_normalize_detects_distro_backport(
+    raw_version: str,
+    extrainfo: str,
+    expected_distro: str,
+) -> None:
+    target = ServiceTarget(
+        host="10.10.10.10",
+        port=22,
+        protocol="tcp",
+        state="open",
+        service_name="ssh",
+        raw_product="OpenSSH",
+        raw_version=raw_version,
+        extrainfo=extrainfo,
+    )
+    normalize_service(target)
+    assert target.distro_backport == expected_distro
