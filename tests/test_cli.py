@@ -430,3 +430,35 @@ def test_run_with_aggregator_calls_aclose_when_present() -> None:
             return "legacy"
 
     assert _run_with_aggregator(_LegacyAgg(), lambda a: a.work()) == "legacy"  # type: ignore[arg-type]
+
+
+def test_renderer_shows_host_column_for_multihost_reports() -> None:
+    rep1 = _fake_report(vuln_id="CVE-2024-1111", product="nginx", version="1.24.0")
+    rep1.target.host = "10.10.10.1"
+    rep1.target.port = 8080
+    rep1.target.service_name = "http"
+    rep1.target.script_outputs = [
+        ScriptOutput(script_id="http-title", output="App One"),
+    ]
+
+    single_buf = StringIO()
+    render_text([rep1], Console(file=single_buf, force_terminal=False, width=140))
+    single_out = single_buf.getvalue()
+    assert "Host" not in single_out
+
+    rep2 = _fake_report(vuln_id="CVE-2024-2222", product="nginx", version="1.24.0")
+    rep2.target.host = "10.10.10.2"
+    rep2.target.port = 8080
+    rep2.target.service_name = "http"
+    rep2.target.script_outputs = [
+        ScriptOutput(script_id="http-title", output="App Two"),
+    ]
+
+    multi_buf = StringIO()
+    render_text([rep1, rep2], Console(file=multi_buf, force_terminal=False, width=140))
+    multi_out = multi_buf.getvalue()
+    assert "Host" in multi_out
+    assert "10.10.10.1" in multi_out
+    assert "10.10.10.2" in multi_out
+    assert "10.10.10.1 8080/tcp" in multi_out
+    assert "10.10.10.2 8080/tcp" in multi_out

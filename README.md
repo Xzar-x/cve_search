@@ -1,6 +1,6 @@
 # cve-search
 
-CTF-focused CVE & Exploit Search CLI built to replace noisy `nmap --script vulners.nse` walls of UUIDs with **one verified, actionable finding per open port** by default (`-n 1`).
+CTF-focused CVE & Exploit Search CLI built to replace noisy `nmap --script vulners.nse` walls of UUIDs with **up to one ranked candidate per open port** by default (`-n 1`).
 
 ## Why `cve-search`?
 
@@ -118,7 +118,7 @@ cve-search parse scan.xml --only-exploits --min-cvss 7.0
 # Include DoS-only CVEs (filtered/penalized by default)
 cve-search parse scan.xml --include-dos -n 3
 
-# Offline mode (searchsploit + local SQLite cache only, zero HTTP requests)
+# Offline CVE lookup (local searchsploit + SQLite cache only, no HTTP requests to CVE sources)
 cve-search parse scan.xml --offline
 
 # Clean JSON on stdout (progress/warnings go to stderr)
@@ -144,7 +144,7 @@ cve-search cache clear
 | `--min-cvss FLOAT` | Minimum CVSS base score filter |
 | `--only-exploits` | Only return findings with a known public exploit or PoC |
 | `--include-dos` | Include pure DoS vulnerabilities |
-| `--offline` | Disable all network requests (local `searchsploit` + cache only) |
+| `--offline` | Skip HTTP requests to online CVE/PoC sources (local `searchsploit` + SQLite cache only; `scan --offline` still runs Nmap) |
 | `--no-cache` | Bypass SQLite cache |
 | `-v, --verbose` | Show descriptions, score breakdown, PoC links, and `searchsploit -m` commands |
 | `--json` | Emit clean JSON to `stdout` |

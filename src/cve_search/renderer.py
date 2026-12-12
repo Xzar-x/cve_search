@@ -173,10 +173,13 @@ def _render_scripts_summary(
     if not with_scripts:
         return
 
+    multi_host = len({rep.target.host for rep in reports}) > 1
+
     console.print()
     console.print("[bold cyan]Podpowiedzi NSE (skrypty Nmap):[/bold cyan]")
     for rep in with_scripts:
-        port_label = _safe_text(f"{_format_port(rep)} — {_format_service(rep)}")
+        prefix = f"{rep.target.host} " if multi_host else ""
+        port_label = _safe_text(f"{prefix}{_format_port(rep)} — {_format_service(rep)}")
         console.print(f"  [cyan]{port_label}[/cyan]")
         for script in rep.target.script_outputs:
             cleaned_output = _strip_ansi(script.output)
@@ -211,12 +214,15 @@ _COMPACT_DASHED_BOX = box.Box(
 
 
 def _render_compact(reports: list[PortReport], console: Console) -> None:
+    multi_host = len({rep.target.host for rep in reports}) > 1
     table = Table(
         box=_COMPACT_DASHED_BOX,
         show_edge=False,
         pad_edge=False,
         border_style="dim",
     )
+    if multi_host:
+        table.add_column("Host", style="blue", no_wrap=True)
     table.add_column("Port", style="cyan", no_wrap=True)
     table.add_column("Usługa / Wersja", style="bold")
     table.add_column("Najlepsze trafienie", style="green", no_wrap=True)
@@ -228,31 +234,38 @@ def _render_compact(reports: list[PortReport], console: Console) -> None:
     for rep_idx, rep in enumerate(reports):
         if rep_idx > 0:
             table.add_section()
+        host_str = _safe_text(rep.target.host)
         port_str = _safe_text(_format_port(rep))
         svc_str = _safe_text(_format_service(rep))
         distro = getattr(rep.target, "distro_backport", "")
         if not rep.findings:
             reason_text = _safe_text(rep.filtered_out_reason or "brak pasujących CVE")
-            table.add_row(
+            empty_row = [
                 port_str,
                 svc_str,
                 "—",
                 "—",
                 "[dim]Brak pewnych trafień CTF[/dim]",
                 f"[dim]{reason_text}[/dim]",
-            )
+            ]
+            if multi_host:
+                empty_row.insert(0, host_str)
+            table.add_row(*empty_row)
             continue
 
         has_any_finding = True
         for idx, finding in enumerate(rep.findings):
-            table.add_row(
+            row = [
                 port_str if idx == 0 else "",
                 svc_str if idx == 0 else "↳",
                 _safe_text(finding.candidate.vuln_id),
                 _safe_text(_format_cvss(finding)),
                 _format_signals(finding, distro_backport=distro),
                 _safe_text(finding.short_reason),
-            )
+            ]
+            if multi_host:
+                row.insert(0, host_str if idx == 0 else "")
+            table.add_row(*row)
 
     console.print(table)
     if has_any_finding:
