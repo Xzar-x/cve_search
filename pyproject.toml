@@ -27,6 +27,7 @@ dev = [
 [project.scripts]
 cve-search = "cve_search.cli:main"
 cvesearch = "cve_search.cli:main"
+cve = "cve_search.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cve_search"]

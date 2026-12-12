@@ -62,6 +62,8 @@ python3 -m venv .venv
 
 ## Usage
 
+*(All CLI commands can also be invoked using the short alias `cve`, e.g. `cve scan 10.129.248.123`.)*
+
 ### 1. Live Nmap scan (`scan`)
 
 By default, `cve-search scan <target>` runs Nmap with:
