@@ -1,12 +1,14 @@
 """Safe asynchronous Nmap subprocess wrapper without shell interpolation."""
 
 import asyncio
+from collections.abc import Callable
 import re
 import shlex
 import shutil
 
 from cve_search.config import (
     DEFAULT_NMAP_MIN_RATE,
+    DEFAULT_NMAP_PN,
     DEFAULT_NMAP_PORTS,
     DEFAULT_NMAP_SCRIPTS,
     DEFAULT_NMAP_TIMING,
@@ -14,7 +16,76 @@ from cve_search.config import (
 
 _TARGET_RE = re.compile(r"^[A-Za-z0-9.:/_,-]+$")
 _PORTS_RE = re.compile(r"^[0-9A-Za-z,:_-]+$")
-_FORBIDDEN_OUTPUT_FLAGS = ("-oN", "-oG", "-oA", "-oS")
+_DURATION_RE = re.compile(r"^[0-9]+(?:ms|s|m|h)?$")
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_VALID_TIMING_VALUES = frozenset({"0", "1", "2", "3", "4", "5"})
+_VALID_VERSION_INTENSITY_VALUES = frozenset({str(i) for i in range(10)})
+
+_ALLOWED_BOOL_FLAGS = frozenset(
+    {
+        "-Pn",
+        "-P0",
+        "-PE",
+        "-sn",
+        "-sT",
+        "-sS",
+        "-sU",
+        "-sC",
+        "-F",
+        "-n",
+        "-R",
+        "-4",
+        "-6",
+        "-r",
+        "--open",
+        "--reason",
+        "--version-light",
+        "--version-all",
+        "--disable-arp-ping",
+        "--defeat-rst-ratelimit",
+        "--randomize-hosts",
+    }
+)
+
+
+def _is_positive_int(val: str) -> bool:
+    return bool(_ASCII_DIGITS_RE.fullmatch(val)) and int(val) >= 1
+
+
+def _is_non_negative_int(val: str) -> bool:
+    return bool(_ASCII_DIGITS_RE.fullmatch(val))
+
+
+def _is_version_intensity(val: str) -> bool:
+    return val in _VALID_VERSION_INTENSITY_VALUES
+
+
+def _is_duration(val: str) -> bool:
+    return bool(_DURATION_RE.fullmatch(val))
+
+
+def _is_valid_port_spec(val: str, *, allow_all: bool = True) -> bool:
+    if not val:
+        return False
+    if val == "-":
+        return allow_all
+    return not val.startswith("-") and bool(_PORTS_RE.fullmatch(val))
+
+
+_VALUE_FLAG_VALIDATORS: dict[str, Callable[[str], bool]] = {
+    "--top-ports": _is_positive_int,
+    "--min-rate": _is_positive_int,
+    "--max-rate": _is_positive_int,
+    "--max-retries": _is_non_negative_int,
+    "--version-intensity": _is_version_intensity,
+    "--host-timeout": _is_duration,
+    "--scan-delay": _is_duration,
+    "--max-scan-delay": _is_duration,
+    "--min-hostgroup": _is_positive_int,
+    "--max-hostgroup": _is_positive_int,
+    "--min-parallelism": _is_positive_int,
+    "--max-parallelism": _is_positive_int,
+}
 
 
 class NmapExecutionError(RuntimeError):
@@ -37,52 +108,159 @@ def validate_target(target: str) -> str:
 
 
 def _validate_extra_args(extra_args: str) -> list[str]:
-    """Parse and sanitize extra Nmap CLI arguments."""
+    """Parse and strictly validate extra Nmap CLI arguments against an allowlist."""
     try:
         tokens = shlex.split(extra_args)
     except ValueError as exc:
         raise NmapExecutionError(f"Błąd parsowania --nmap-args: {exc}") from exc
 
     sanitized: list[str] = []
-    skip_next = False
-    for idx, token in enumerate(tokens):
-        if skip_next:
-            skip_next = False
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        token = tokens[idx]
+
+        # Normalized-away flags already enforced by build_nmap_command
+        if token in {"-sV", "-oX-"}:
+            idx += 1
             continue
-        if any(token == flag or token.startswith(flag) for flag in _FORBIDDEN_OUTPUT_FLAGS):
-            raise NmapExecutionError(
-                f"Niedozwolona flaga wyjścia Nmap w --nmap-args: {token}"
-            )
         if token == "-oX":
-            next_tok = tokens[idx + 1] if idx + 1 < len(tokens) else None
+            next_tok = tokens[idx + 1] if idx + 1 < total else None
             if next_tok != "-":
                 raise NmapExecutionError(
                     "Flaga -oX w --nmap-args może wskazywać wyłącznie na '-'."
                 )
-            skip_next = True
+            idx += 2
             continue
-        if token.startswith("-oX") and token != "-oX-":
-            raise NmapExecutionError(
-                f"Niedozwolona flaga wyjścia Nmap w --nmap-args: {token}"
-            )
-        if token in {"-sV", "-oX-"}:
+
+        # Internal meta-flag allowing users to opt out of default -Pn
+        if token == "--disable-pn":
+            sanitized.append(token)
+            idx += 1
             continue
-        sanitized.append(token)
+
+        # Allowed standalone boolean flags
+        if token in _ALLOWED_BOOL_FLAGS:
+            sanitized.append(token)
+            idx += 1
+            continue
+
+        # Host discovery probe flags with optional portlist (-PS, -PA, -PS22,80)
+        if token in {"-PS", "-PA"}:
+            sanitized.append(token)
+            idx += 1
+            continue
+        if token.startswith(("-PS", "-PA")) and len(token) > 3:
+            if not _is_valid_port_spec(token[3:], allow_all=False):
+                raise NmapExecutionError(
+                    f"Nieprawidłowa specyfikacja portów w --nmap-args: {token}"
+                )
+            sanitized.append(token)
+            idx += 1
+            continue
+
+        # Port specification (-p-, -p <spec>, -p<spec>)
+        if token == "-p-":
+            sanitized.append("-p-")
+            idx += 1
+            continue
+        if token == "-p":
+            if idx + 1 >= total:
+                raise NmapExecutionError("Brak wartości dla flagi -p w --nmap-args.")
+            val = tokens[idx + 1]
+            if not _is_valid_port_spec(val, allow_all=True):
+                raise NmapExecutionError(
+                    f"Nieprawidłowa specyfikacja portów dla -p w --nmap-args: {val}"
+                )
+            if val == "-":
+                sanitized.append("-p-")
+            else:
+                sanitized.extend(["-p", val])
+            idx += 2
+            continue
+        if token.startswith("-p") and len(token) > 2:
+            val = token[2:]
+            if not _is_valid_port_spec(val, allow_all=False):
+                raise NmapExecutionError(
+                    f"Nieprawidłowa specyfikacja portów w --nmap-args: {token}"
+                )
+            sanitized.append(token)
+            idx += 1
+            continue
+
+        # Timing template (-T <0..5>, -T<0..5>)
+        if token == "-T":
+            if idx + 1 >= total:
+                raise NmapExecutionError("Brak wartości dla flagi -T w --nmap-args.")
+            val = tokens[idx + 1]
+            if val not in _VALID_TIMING_VALUES:
+                raise NmapExecutionError(
+                    f"Nieprawidłowa wartość timing dla -T w --nmap-args: {val} (dozwolone 0..5)."
+                )
+            sanitized.extend(["-T", val])
+            idx += 2
+            continue
+        if token.startswith("-T") and len(token) > 2:
+            val = token[2:]
+            if val not in _VALID_TIMING_VALUES:
+                raise NmapExecutionError(
+                    f"Nieprawidłowa wartość timing w --nmap-args: {token} (dozwolone 0..5)."
+                )
+            sanitized.append(token)
+            idx += 1
+            continue
+
+        # Long value flags in --flag=val form
+        if token.startswith("--") and "=" in token:
+            flag, val = token.split("=", 1)
+            validator = _VALUE_FLAG_VALIDATORS.get(flag)
+            if validator is None:
+                raise NmapExecutionError(
+                    f"Niedozwolona flaga Nmap w --nmap-args: {token}"
+                )
+            if not validator(val):
+                raise NmapExecutionError(
+                    f"Nieprawidłowa wartość dla flagi {flag} w --nmap-args: {val}"
+                )
+            sanitized.append(token)
+            idx += 1
+            continue
+
+        # Long value flags in --flag val form
+        if token in _VALUE_FLAG_VALIDATORS:
+            if idx + 1 >= total:
+                raise NmapExecutionError(
+                    f"Brak wartości dla flagi {token} w --nmap-args."
+                )
+            val = tokens[idx + 1]
+            if not _VALUE_FLAG_VALIDATORS[token](val):
+                raise NmapExecutionError(
+                    f"Nieprawidłowa wartość dla flagi {token} w --nmap-args: {val}"
+                )
+            sanitized.extend([token, val])
+            idx += 2
+            continue
+
+        raise NmapExecutionError(
+            f"Niedozwolony argument Nmap w --nmap-args: {token}"
+        )
+
     return sanitized
 
 
 def _has_port_flag(tokens: list[str]) -> bool:
     return any(
         t in {"-p", "-F"}
-        or t.startswith("--top-ports")
-        or (t.startswith("-p") and len(t) > 2 and (t[2].isdigit() or t[2] == "-"))
+        or t == "--top-ports"
+        or t.startswith("--top-ports=")
+        or (t.startswith("-p") and len(t) > 2)
         for t in tokens
     )
 
 
 def _has_timing_flag(tokens: list[str]) -> bool:
     return any(
-        t == "-T" or (t.startswith("-T") and len(t) == 3 and t[2].isdigit())
+        t == "-T" or (t.startswith("-T") and len(t) == 3 and t[2] in _VALID_TIMING_VALUES)
         for t in tokens
     )
 
@@ -92,6 +270,13 @@ def _has_rate_flag(tokens: list[str]) -> bool:
         t in {"--min-rate", "--max-rate"}
         or t.startswith("--min-rate=")
         or t.startswith("--max-rate=")
+        for t in tokens
+    )
+
+
+def _has_host_discovery_flag(tokens: list[str]) -> bool:
+    return any(
+        t in {"-Pn", "-P0", "-PE", "-sn"} or t.startswith(("-PS", "-PA"))
         for t in tokens
     )
 
@@ -112,8 +297,14 @@ def build_nmap_command(
 ) -> list[str]:
     """Build a safe Nmap argument vector enforcing -sV and XML stdout output."""
     validated_target = validate_target(target)
-    extra_tokens = _validate_extra_args(extra_args) if extra_args else []
+    raw_extra_tokens = _validate_extra_args(extra_args) if extra_args else []
+    disable_pn = "--disable-pn" in raw_extra_tokens
+    extra_tokens = [t for t in raw_extra_tokens if t != "--disable-pn"]
+
     cmd = ["nmap", "-sV", "-oX", "-"]
+
+    if DEFAULT_NMAP_PN and not disable_pn and not _has_host_discovery_flag(extra_tokens):
+        cmd.append("-Pn")
 
     if ports is not None and ports != "":
         if ports == "-":
@@ -179,7 +370,7 @@ async def run_nmap_scan(
             proc.communicate(),
             timeout=timeout,
         )
-    except TimeoutError as exc:
+    except (TimeoutError, asyncio.TimeoutError) as exc:
         proc.kill()
         await proc.wait()
         raise NmapExecutionError(

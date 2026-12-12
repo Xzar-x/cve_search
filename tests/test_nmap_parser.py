@@ -2,7 +2,7 @@
 
 import pytest
 
-from cve_search.nmap_parser import NmapParseError, parse_nmap_xml
+from cve_search.nmap_parser import NmapParseError, _strip_ansi, parse_nmap_xml
 
 
 def test_parse_multiport_nmap_xml(sample_nmap_xml: str) -> None:
@@ -58,6 +58,98 @@ def test_parse_nmap_xml_fallback_hostname_and_empty_service() -> None:
 def test_parse_nmap_xml_invalid_raises(bad_xml: str) -> None:
     with pytest.raises(NmapParseError):
         parse_nmap_xml(bad_xml)
+
+
+def test_parse_nmap_xml_rejects_xxe_entities() -> None:
+    xxe_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE foo [
+      <!ENTITY xxe SYSTEM "file:///etc/passwd">
+    ]>
+    <nmaprun>
+      <host>
+        <address addr="10.10.10.10" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="80">
+            <state state="open"/>
+            <service name="http" product="&xxe;" version="1.0"/>
+          </port>
+        </ports>
+      </host>
+    </nmaprun>"""
+    with pytest.raises(NmapParseError):
+        parse_nmap_xml(xxe_xml)
+
+
+def test_parse_nmap_xml_rejects_entity_expansion() -> None:
+    lolz_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE lolz [
+      <!ENTITY lol "lol">
+      <!ENTITY lol2 "&lol;&lol;&lol;">
+    ]>
+    <nmaprun>
+      <host>
+        <address addr="10.10.10.10" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="80">
+            <state state="open"/>
+            <service name="http" product="&lol2;"/>
+          </port>
+        </ports>
+      </host>
+    </nmaprun>"""
+    with pytest.raises(NmapParseError):
+        parse_nmap_xml(lolz_xml)
+
+
+def test_strip_ansi_helper() -> None:
+    assert _strip_ansi("\x1b[31mRed\x1b[0m Text") == "Red Text"
+    assert _strip_ansi("\x1b]0;Evil Title\x07Safe") == "Safe"
+    assert _strip_ansi("\x1b]8;;https://evil.test\x1b\\Click\x1b]8;;\x1b\\") == "Click"
+    assert _strip_ansi("A\x1bMB\x00C\rD\x7f\tE\nF") == "ABCD\tE\nF"
+
+
+def test_parse_nmap_xml_strips_ansi_sequences() -> None:
+    xml = (
+        '<nmaprun><host><status state="up"/>'
+        '<address addr="10.10.10.10" addrtype="ipv4"/>'
+        "<ports>"
+        '<port protocol="tcp" portid="80">'
+        '<state state="open"/>'
+        '<service name="\x1b[33mhttp\x1b[0m" '
+        'product="\x1b[31mEvilNginx\x1b[0m" '
+        'version="&#x1b;[1m1.24.0&#x1b;[0m" '
+        'extrainfo="\x1b]0;pwned\x07Ubuntu Linux" '
+        'ostype="\x1b[32mLinux\x1b[0m">'
+        "<cpe>\x1b[31mcpe:/a:igor_sysoev:nginx:1.24.0\x1b[0m</cpe>"
+        "</service>"
+        '<script id="http-title" output="\x1b[31mHacked\x1b[0m&#xa;\x1b]0;title\x07Line&#x9;2&#13;"/>'
+        "</port>"
+        "</ports></host></nmaprun>"
+    )
+    targets = parse_nmap_xml(xml)
+    assert len(targets) == 1
+    target = targets[0]
+    assert target.service_name == "http"
+    assert target.raw_product == "EvilNginx"
+    assert target.raw_version == "1.24.0"
+    assert target.extrainfo == "Ubuntu Linux"
+    assert target.ostype == "Linux"
+    assert target.raw_cpes == ["cpe:/a:igor_sysoev:nginx:1.24.0"]
+    assert len(target.script_outputs) == 1
+    assert target.script_outputs[0].script_id == "http-title"
+    assert target.script_outputs[0].output == "Hacked\nLine\t2"
+    for val in (
+        target.service_name,
+        target.raw_product,
+        target.raw_version,
+        target.extrainfo,
+        target.ostype,
+        target.raw_cpes[0],
+        target.script_outputs[0].output,
+    ):
+        assert "\x1b" not in val
+        assert "\x07" not in val
+        assert "\r" not in val
 
 
 def test_parse_nmap_xml_extracts_nse_scripts() -> None:

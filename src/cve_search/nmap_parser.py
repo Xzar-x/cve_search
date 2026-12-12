@@ -1,29 +1,70 @@
 """Parser for Nmap XML (-oX) output into ServiceTarget records."""
 
-import xml.etree.ElementTree as ET
+from __future__ import annotations
+
+import re
+from typing import TYPE_CHECKING
+
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 
 from cve_search.models import ScriptOutput, ServiceTarget
 
+if TYPE_CHECKING:
+    from xml.etree.ElementTree import Element
+
 _OPEN_STATES = {"open", "open|filtered"}
+
+# ANSI escape sequence & control-character sanitization
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_OSC_XML_SAFE_RE = re.compile(r"\x1b\][^\x07\x1b<>\"']*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
+_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_C0_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_XML_ILLEGAL_C0_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_XML_ESC_CHARREF_RE = re.compile(r"&#(?:x0*1[bB]|0*27);")
+_XML_BEL_CHARREF_RE = re.compile(r"&#(?:x0*7|0*7);")
 
 
 class NmapParseError(ValueError):
     """Raised when Nmap XML input is empty, malformed, or not an nmaprun document."""
 
 
-def _extract_host_address(host_el: ET.Element) -> str:
+def _strip_ansi(text: str) -> str:
+    """Remove ANSI escape sequences (OSC/CSI/ESC) and C0 control chars, keeping \\n and \\t."""
+    if not text:
+        return text
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_ESC_RE.sub("", cleaned)
+    cleaned = _C0_CONTROL_RE.sub("", cleaned)
+    return cleaned
+
+
+def _sanitize_xml_ansi(xml_content: str) -> str:
+    """Strip ANSI escape sequences and XML-illegal C0 control bytes before XML 1.0 parsing."""
+    cleaned = _XML_ESC_CHARREF_RE.sub("\x1b", xml_content)
+    cleaned = _XML_BEL_CHARREF_RE.sub("\x07", cleaned)
+    cleaned = _ANSI_OSC_XML_SAFE_RE.sub("", cleaned)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_ESC_RE.sub("", cleaned)
+    cleaned = _XML_ILLEGAL_C0_RE.sub("", cleaned)
+    return cleaned
+
+
+def _extract_host_address(host_el: Element) -> str:
     """Extract preferred IPv4/IPv6 address or fallback hostname from a <host> element."""
     addresses = host_el.findall("address")
     for preferred_type in ("ipv4", "ipv6"):
         for addr_el in addresses:
             if addr_el.get("addrtype") == preferred_type and addr_el.get("addr"):
-                return addr_el.get("addr", "").strip()
+                return _strip_ansi(addr_el.get("addr", "")).strip()
     for addr_el in addresses:
         if addr_el.get("addr"):
-            return addr_el.get("addr", "").strip()
+            return _strip_ansi(addr_el.get("addr", "")).strip()
 
     for hostname_el in host_el.findall("./hostnames/hostname"):
-        name = (hostname_el.get("name") or "").strip()
+        name = _strip_ansi(hostname_el.get("name") or "").strip()
         if name:
             return name
     return "unknown"
@@ -34,10 +75,11 @@ def parse_nmap_xml(xml_content: str) -> list[ServiceTarget]:
     if not xml_content or not xml_content.strip():
         raise NmapParseError("Pusty dokument XML Nmap.")
 
+    sanitized_xml = _sanitize_xml_ansi(xml_content)
     try:
-        root = ET.fromstring(xml_content)
-    except ET.ParseError as exc:
-        raise NmapParseError(f"Uszkodzony XML Nmap: {exc}") from exc
+        root = ET.fromstring(sanitized_xml)
+    except (ET.ParseError, DefusedXmlException) as exc:
+        raise NmapParseError(f"Uszkodzony lub niebezpieczny XML Nmap: {exc}") from exc
 
     if root.tag != "nmaprun":
         raise NmapParseError(f"Nieprawidłowy element główny XML: '{root.tag}' (oczekiwano 'nmaprun').")
@@ -73,19 +115,21 @@ def parse_nmap_xml(xml_content: str) -> list[ServiceTarget]:
             raw_cpes: list[str] = []
 
             if service_el is not None:
-                service_name = (service_el.get("name") or "").strip()
-                raw_product = (service_el.get("product") or "").strip()
-                raw_version = (service_el.get("version") or "").strip()
-                extrainfo = (service_el.get("extrainfo") or "").strip()
-                ostype = (service_el.get("ostype") or "").strip()
+                service_name = _strip_ansi(service_el.get("name") or "").strip()
+                raw_product = _strip_ansi(service_el.get("product") or "").strip()
+                raw_version = _strip_ansi(service_el.get("version") or "").strip()
+                extrainfo = _strip_ansi(service_el.get("extrainfo") or "").strip()
+                ostype = _strip_ansi(service_el.get("ostype") or "").strip()
                 for cpe_el in service_el.findall("cpe"):
-                    if cpe_el.text and cpe_el.text.strip():
-                        raw_cpes.append(cpe_el.text.strip())
+                    if cpe_el.text:
+                        cleaned_cpe = _strip_ansi(cpe_el.text).strip()
+                        if cleaned_cpe:
+                            raw_cpes.append(cleaned_cpe)
 
             script_outputs: list[ScriptOutput] = []
             for script_el in port_el.findall("script"):
-                script_id = (script_el.get("id") or "").strip()
-                raw_output = (script_el.get("output") or "").strip()
+                script_id = _strip_ansi(script_el.get("id") or "").strip()
+                raw_output = _strip_ansi(script_el.get("output") or "").strip()
                 cleaned_lines = [line.strip() for line in raw_output.splitlines() if line.strip()]
                 if script_id and cleaned_lines:
                     script_outputs.append(

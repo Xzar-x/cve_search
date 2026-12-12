@@ -24,7 +24,11 @@ DEFAULT_SEARCHSPLOIT_TIMEOUT = 15
 # Default Nmap scan flags (override via CLI options or edit here)
 DEFAULT_NMAP_PORTS = "-"
 DEFAULT_NMAP_TIMING = 4
-DEFAULT_NMAP_MIN_RATE = 5000
+# 1500 pkt/s is safer over VPN links (e.g. HTB OpenVPN) with -p-;
+# higher values like 5000 frequently drop packets and miss open ports.
+# Override via --nmap-args "--min-rate ..." when scanning on a fast LAN.
+DEFAULT_NMAP_MIN_RATE = 1500
+DEFAULT_NMAP_PN = True
 DEFAULT_NMAP_SCRIPTS = "http-title,http-auth,http-headers,ssh-auth-methods"
 
 
