@@ -83,7 +83,7 @@ cve-search scan 10.129.248.123 -p 22,80 --nmap-args "--min-rate 1000 --open"
 # Include lightweight NSE scripts (http-title, http-auth, http-headers, ssh-auth-methods)
 cve-search scan 10.129.248.123 -p 22,80 --scripts
 
-# Show top 3 findings per port with links, score breakdown, and searchsploit -m commands
+# Show up to 3 short summaries per port
 cve-search scan 10.129.248.123 -p 22,80 -n 3 -v
 ```
 
@@ -94,6 +94,9 @@ cve-search scan 10.129.248.123 -p 22,80 -n 3 -v
 ```bash
 # Explicit parse command
 cve-search parse scan.xml -n 3 -v
+
+# Detailed report with references and score breakdowns
+cve-search parse scan.xml -vv
 
 # Smart dispatch directly on .xml file or '-'
 cve-search scan.xml
@@ -146,14 +149,16 @@ cve-search cache clear
 | `--include-dos` | Include pure DoS vulnerabilities |
 | `--offline` | Skip HTTP requests to online CVE/PoC sources (local `searchsploit` + SQLite cache only; `scan --offline` still runs Nmap) |
 | `--no-cache` | Bypass SQLite cache |
-| `-v, --verbose` | Show descriptions, score breakdown, PoC links, and `searchsploit -m` commands |
+| `-v, --verbose` | Show a short description, CVSS, version match, tags and a one-line preview per script |
+| `-vv` | Show detailed panels with score breakdowns, links, references and full script output |
 | `--json` | Emit clean JSON to `stdout` |
 
 ---
 
 ## Output Indicators & Security Notes
 
-- **Compact reports** group services under each host address. The footer counts the displayed candidates per service, including repeated IDs across services. Use `-v` for descriptions, tags and filtering details.
+- **Compact reports** group services under each host address. The footer counts the displayed candidates per service, including repeated IDs across services.
+- **Verbose reports** number candidates separately for each port when it has multiple results. Repeat `-v` or `--verbose` to see the detailed report.
 - **Version and backport notes**
   - `✓` — the reported version matches an exact version or an affected range in the source data. A possible backport takes precedence in the compact view.
   - `Wersja niepotwierdzona` — the version match could not be verified against structured affected ranges.
@@ -164,7 +169,7 @@ cve-search cache clear
   - ANSI escape sequences and stray control characters are stripped from untrusted Nmap banners, script outputs, and upstream descriptions before terminal rendering.
   - `--nmap-args` validates every token against a strict allowlist of safe Nmap options.
 - **GitHub PoC safety:**
-  - Public GitHub PoC repositories are unverified third-party code and may contain fake exploits or malware. Always review PoC source code before executing it (a reminder is also displayed in `-v`/`--verbose` output whenever GitHub PoCs are listed).
+  - Public GitHub PoC repositories are unverified third-party code and may contain fake exploits or malware. Always review PoC source code before executing it (a reminder is also displayed in `-vv` output whenever GitHub PoCs are listed).
 
 ---
 

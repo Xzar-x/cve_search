@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 import sys
-from typing import TypeVar
+from typing import Annotated, TypeVar
 
 from rich.console import Console
 from rich.markup import escape
@@ -31,6 +31,13 @@ app.add_typer(cache_app, name="cache")
 
 _KNOWN_COMMANDS = {"scan", "parse", "lookup", "cache"}
 _T = TypeVar("_T")
+_Verbosity = Annotated[
+    int,
+    typer.Option(
+        "-v", "--verbose", count=True, show_default=False,
+        help="Krótki opis i tagi. Użyj -vv po punktację, linki i szczegóły.",
+    ),
+]
 
 
 def _build_scan_options(
@@ -40,7 +47,7 @@ def _build_scan_options(
     include_dos: bool = False,
     offline: bool = False,
     no_cache: bool = False,
-    verbose: bool = False,
+    verbose: int = 0,
     json_output: bool = False,
     github_top: int = 3,
 ) -> ScanOptions:
@@ -138,7 +145,7 @@ def scan_cmd(
         help="Bez zapytań HTTP do źródeł CVE (Nmap nadal skanuje cel; tylko lokalny searchsploit + cache)",
     ),
     no_cache: bool = typer.Option(False, "--no-cache", help="Pomiń lokalny cache SQLite"),
-    verbose: bool = typer.Option(False, "-v", "--verbose", help="Widok szczegółowy (linki, searchsploit -m, punktacja)"),
+    verbose: _Verbosity = 0,
     json_output: bool = typer.Option(False, "--json", help="Czysty wynik JSON na stdout"),
     github_top: int = typer.Option(3, "--github-top", min=0, help="Maks. kandydatów na port sprawdzanych na GitHubie"),
 ) -> None:
@@ -194,7 +201,7 @@ def parse_cmd(
         help="Bez zapytań HTTP do źródeł CVE (tylko lokalny searchsploit + cache)",
     ),
     no_cache: bool = typer.Option(False, "--no-cache", help="Pomiń lokalny cache SQLite"),
-    verbose: bool = typer.Option(False, "-v", "--verbose", help="Widok szczegółowy"),
+    verbose: _Verbosity = 0,
     json_output: bool = typer.Option(False, "--json", help="Czysty wynik JSON na stdout"),
     github_top: int = typer.Option(3, "--github-top", min=0, help="Maks. kandydatów na port sprawdzanych na GitHubie"),
 ) -> None:
@@ -250,7 +257,7 @@ def lookup_cmd(
         help="Bez zapytań HTTP do źródeł CVE (tylko lokalny searchsploit + cache)",
     ),
     no_cache: bool = typer.Option(False, "--no-cache", help="Pomiń lokalny cache SQLite"),
-    verbose: bool = typer.Option(False, "-v", "--verbose", help="Widok szczegółowy"),
+    verbose: _Verbosity = 0,
     json_output: bool = typer.Option(False, "--json", help="Czysty wynik JSON na stdout"),
     github_top: int = typer.Option(3, "--github-top", min=0, help="Maks. kandydatów sprawdzanych na GitHubie"),
 ) -> None:

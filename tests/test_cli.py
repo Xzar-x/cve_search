@@ -76,6 +76,56 @@ def test_cli_parse_file_and_stdin(tmp_path: Path, sample_nmap_xml: str) -> None:
         assert parsed[0]["findings"][0]["vuln_id"] == "CVE-2024-6387"
 
 
+def test_cli_verbose_summary_and_full_report(sample_nmap_xml: str) -> None:
+    report = _fake_report("CVE-2099-0001", "Example Web", "1.2.3")
+    finding = report.findings[0]
+    finding.short_reason = "Short summary"
+    finding.candidate.description = "Detailed description"
+    finding.candidate.references = ["https://example.com/report"]
+    report.target.script_outputs = [ScriptOutput("info", "Preview " * 40 + "\nLast line")]
+
+    def parse(*flags: str) -> str:
+        result = runner.invoke(app, ["parse", "-", "--offline", *flags], input=sample_nmap_xml)
+        assert result.exit_code == 0, result.output
+        return result.stdout
+
+    with patch("cve_search.cli.CveAggregator.analyze_targets", new=AsyncMock(return_value=[report])):
+        summary = parse("-v")
+        assert parse("--verbose") == summary
+        assert "Short summary" in summary
+        assert "Detailed description" not in summary
+        assert "Punktacja:" not in summary
+        assert "https://" not in summary
+        assert "[info] Preview" in summary
+        assert "Last line" not in summary
+        assert "-vv" in summary
+        assert "#1" not in summary
+
+        full = parse("-vv")
+        assert parse("--verbose", "--verbose") == full
+        assert "Detailed description" in full
+        assert "Punktacja:" in full
+        assert "https://example.com/report" in full
+        assert "Last line" in full
+        assert "#1" not in full
+        assert json.loads(parse("-vv", "--json")) == json.loads(parse("--json"))
+
+
+def test_verbose_numbers_only_multiple_findings_per_service() -> None:
+    report = _fake_report("CVE-2099-0001")
+    report.findings.extend(_fake_report("CVE-2099-0002").findings)
+    single = _fake_report("CVE-2099-0003")
+    single.target.port = 8022
+    for level in (1, 2):
+        buf = StringIO()
+        render_text([report, single], Console(file=buf, force_terminal=False, width=80), verbose=level)
+        text = buf.getvalue()
+        assert "#1 CVE-2099-0001" in text
+        assert "#2 CVE-2099-0002" in text
+        assert "CVE-2099-0003" in text
+        assert text.count("#1") == 1
+
+
 def test_cli_lookup_product_version_json() -> None:
     fake = _fake_report(vuln_id="CVE-2023-44487", product="nginx", version="1.24.0")
     with patch(
@@ -190,6 +240,7 @@ def test_renderer_escapes_rich_markup_in_external_data() -> None:
     assert "host[/bold]" in out_buf.getvalue()
     assert "nginx[/red]" in out_buf.getvalue()
     render_text([rep_with_finding, rep_empty], out_con, verbose=True, err_console=err_con)
+    render_text([rep_with_finding, rep_empty], out_con, verbose=2, err_console=err_con)
 
     assert "CVE-2024-9999" in out_buf.getvalue()
     assert "Warning [/yellow]" in err_buf.getvalue()
@@ -349,6 +400,7 @@ def test_renderer_strips_ansi_escape_sequences() -> None:
 
     render_text([rep], out_con, verbose=False, err_console=err_con)
     render_text([rep], out_con, verbose=True, err_console=err_con)
+    render_text([rep], out_con, verbose=2, err_console=err_con)
 
     stdout_text = out_buf.getvalue()
     stderr_text = err_buf.getvalue()
@@ -361,7 +413,7 @@ def test_renderer_strips_ansi_escape_sequences() -> None:
     assert "RED_WARN" in stderr_text
 
 
-def test_renderer_verbose_shows_github_poc_safety_warning() -> None:
+def test_renderer_full_report_shows_github_poc_safety_warning() -> None:
     rep_with_poc = _fake_report()
     rep_with_poc.findings[0].candidate.poc_repos = [
         PoCRepo(
@@ -373,12 +425,12 @@ def test_renderer_verbose_shows_github_poc_safety_warning() -> None:
     ]
 
     buf_with_poc = StringIO()
-    render_text([rep_with_poc], Console(file=buf_with_poc, force_terminal=False, width=140), verbose=True)
+    render_text([rep_with_poc], Console(file=buf_with_poc, force_terminal=False, width=140), verbose=2)
     assert "przejrzyj kod" in buf_with_poc.getvalue().lower()
 
     rep_without_poc = _fake_report()
     buf_without_poc = StringIO()
-    render_text([rep_without_poc], Console(file=buf_without_poc, force_terminal=False, width=140), verbose=True)
+    render_text([rep_without_poc], Console(file=buf_without_poc, force_terminal=False, width=140), verbose=2)
     assert "przejrzyj kod" not in buf_without_poc.getvalue().lower()
 
 
@@ -409,7 +461,7 @@ def test_build_scan_options_helper() -> None:
     assert default_opts.include_dos is False
     assert default_opts.offline is False
     assert default_opts.no_cache is False
-    assert default_opts.verbose is False
+    assert default_opts.verbose == 0
     assert default_opts.output_format == OutputFormat.TEXT
     assert default_opts.github_top == 3
 
@@ -420,7 +472,7 @@ def test_build_scan_options_helper() -> None:
         include_dos=True,
         offline=True,
         no_cache=True,
-        verbose=True,
+        verbose=2,
         json_output=True,
         github_top=10,
     )
@@ -430,7 +482,7 @@ def test_build_scan_options_helper() -> None:
     assert custom_opts.include_dos is True
     assert custom_opts.offline is True
     assert custom_opts.no_cache is True
-    assert custom_opts.verbose is True
+    assert custom_opts.verbose == 2
     assert custom_opts.output_format == OutputFormat.JSON
     assert custom_opts.github_top == 10
 

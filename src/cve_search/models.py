@@ -173,7 +173,7 @@ class ScanOptions:
     include_dos: bool = False
     offline: bool = False
     no_cache: bool = False
-    verbose: bool = False
+    verbose: int = 0
     output_format: OutputFormat = OutputFormat.TEXT
     github_top: int = 3
     searchsploit_cve_top: int = 8
