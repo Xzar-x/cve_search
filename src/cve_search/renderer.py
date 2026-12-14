@@ -4,11 +4,13 @@ import json
 import re
 from typing import Any
 
-from rich import box
+from rich.cells import cell_len
 from rich.console import Console
 from rich.markup import escape
+from rich.padding import Padding
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from cve_search.models import PortReport, ScoredFinding, VersionMatchStatus
 
@@ -51,20 +53,6 @@ def _format_cvss(finding: ScoredFinding) -> str:
         return "—"
     sev = f" {c.cvss_severity}" if c.cvss_severity else ""
     return f"{c.cvss_score:.1f}{sev}"
-
-
-def _format_signals(finding: ScoredFinding, distro_backport: str = "") -> str:
-    parts = [_safe_text(f"[{tag}]") for tag in finding.tags]
-    status = finding.candidate.version_match
-    if status == VersionMatchStatus.UNVERIFIED:
-        parts.append(f"[yellow]{escape('[?ver]')}[/yellow]")
-    elif status == VersionMatchStatus.MINOR_ONLY:
-        parts.append(f"[dim]{escape('[~ver]')}[/dim]")
-    if not parts:
-        parts.append(_safe_text(f"[{status.value}]"))
-    if distro_backport and not any(t.lower() == "backport?" for t in finding.tags):
-        parts.append(f"[yellow]{escape('[backport?]')}[/yellow]")
-    return " ".join(parts)
 
 
 def render_json(reports: list[PortReport]) -> str:
@@ -148,10 +136,9 @@ def render_text(
 
     if verbose:
         _render_verbose(reports, console)
+        _render_scripts_summary(reports, console, verbose=True)
     else:
         _render_compact(reports, console)
-
-    _render_scripts_summary(reports, console, verbose=verbose)
 
     warn_target = err_console or console
     all_warnings: list[str] = []
@@ -201,77 +188,121 @@ def _render_scripts_summary(
                 console.print(f"    [magenta]{tag}[/magenta] {_safe_text(preview)}")
 
 
-_COMPACT_DASHED_BOX = box.Box(
-    "    \n"
-    "    \n"
-    " ── \n"
-    "    \n"
-    " ┄┄ \n"
-    " ┄┄ \n"
-    "    \n"
-    "    \n"
-)
+_MIN_TABLE_WIDTH = 50
+_PORT_WIDTH = 9  # 65535/tcp
+_CANDIDATE_WIDTH = 17
+_CVSS_WIDTH = 4
+_COLUMN_GAP = 2
+
+
+def _print_compact_row(
+    console: Console,
+    width: int,
+    port: str,
+    service: str,
+    candidate: str,
+    cvss: str,
+    *,
+    header: bool = False,
+) -> None:
+    """Keep columns aligned across hosts, leaving notes free to span the full row."""
+    port_cell = Text(_strip_ansi(port), style="cyan")
+    service_cell = Text(_strip_ansi(service))
+    candidate_cell = Text(_strip_ansi(candidate), style="dim" if candidate == "—" else "bold")
+    cvss_cell = Text(cvss, style="dim" if cvss == "—" else "")
+
+    if width < _MIN_TABLE_WIDTH:
+        if header:
+            return
+        if port:
+            console.print(Text.assemble(port_cell, "  ", service_cell))
+        score = f"  CVSS {cvss}" if cvss != "—" else ""
+        console.print(Text.assemble("  ", candidate_cell, score))
+        return
+
+    row = Table.grid(padding=(0, _COLUMN_GAP), expand=True)
+    row.width = width
+    row.add_column(width=_PORT_WIDTH, overflow="fold")
+    row.add_column(ratio=1, overflow="fold")
+    row.add_column(width=_CANDIDATE_WIDTH, overflow="fold")
+    row.add_column(width=_CVSS_WIDTH, justify="right")
+    if header:
+        row.add_row(port, service, candidate, cvss, style="bold dim")
+    else:
+        row.add_row(port_cell, service_cell, candidate_cell, cvss_cell)
+    console.print(row)
+
+
+def _version_note(finding: ScoredFinding, distro_backport: str) -> str:
+    notes = []
+    status = finding.candidate.version_match
+    if status == VersionMatchStatus.UNVERIFIED:
+        notes.append("Wersja niepotwierdzona")
+    elif status == VersionMatchStatus.MINOR_ONLY:
+        notes.append("Zgodna tylko wersja główna i poboczna")
+    if distro_backport:
+        notes.append("możliwy backport")
+    return " · ".join(notes)
+
+
+def _count_label(count: int, singular: str, few: str, many: str) -> str:
+    """Select the Polish noun form for a non-negative count."""
+    if count == 1:
+        return f"{count} {singular}"
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return f"{count} {few}"
+    return f"{count} {many}"
 
 
 def _render_compact(reports: list[PortReport], console: Console) -> None:
-    multi_host = len({rep.target.host for rep in reports}) > 1
-    table = Table(
-        box=_COMPACT_DASHED_BOX,
-        show_edge=False,
-        pad_edge=False,
-        border_style="dim",
-    )
-    if multi_host:
-        table.add_column("Host", style="blue", no_wrap=True)
-    table.add_column("Port", style="cyan", no_wrap=True)
-    table.add_column("Usługa / Wersja", style="bold")
-    table.add_column("Najlepsze trafienie", style="green", no_wrap=True)
-    table.add_column("CVSS", justify="right", no_wrap=True)
-    table.add_column("Exploit / Sygnały", style="magenta")
-    table.add_column("Powód / Skrót")
+    by_host: dict[str, list[PortReport]] = {}
+    service_width = 28
+    for report in reports:
+        by_host.setdefault(report.target.host, []).append(report)
+        service_width = max(service_width, cell_len(_strip_ansi(report.target.display_service)))
 
-    has_any_finding = False
-    for rep_idx, rep in enumerate(reports):
-        if rep_idx > 0:
-            table.add_section()
-        host_str = _safe_text(rep.target.host)
-        port_str = _safe_text(_format_port(rep))
-        svc_str = _safe_text(_format_service(rep))
-        distro = getattr(rep.target, "distro_backport", "")
-        if not rep.findings:
-            reason_text = _safe_text(rep.filtered_out_reason or "brak pasujących CVE")
-            empty_row = [
-                port_str,
-                svc_str,
-                "—",
-                "—",
-                "[dim]Brak pewnych trafień CTF[/dim]",
-                f"[dim]{reason_text}[/dim]",
-            ]
-            if multi_host:
-                empty_row.insert(0, host_str)
-            table.add_row(*empty_row)
-            continue
+    fixed_width = _PORT_WIDTH + _CANDIDATE_WIDTH + _CVSS_WIDTH + 3 * _COLUMN_GAP
+    width = min(console.width, fixed_width + service_width)
+    manual = reports[0].target.state == "manual"
+    indent = _PORT_WIDTH + _COLUMN_GAP if width >= _MIN_TABLE_WIDTH else 2
+    for index, (host, group) in enumerate(by_host.items()):
+        if index:
+            console.print()
+        if not manual:
+            console.print(Text(_strip_ansi(host), style="bold blue"))
+            console.print(Text("─" * width, style="dim"))
+        _print_compact_row(console, width, "PORT", "SERVICE", "CANDIDATE", "CVSS", header=True)
 
-        has_any_finding = True
-        for idx, finding in enumerate(rep.findings):
-            row = [
-                port_str if idx == 0 else "",
-                svc_str if idx == 0 else "↳",
-                _safe_text(finding.candidate.vuln_id),
-                _safe_text(_format_cvss(finding)),
-                _format_signals(finding, distro_backport=distro),
-                _safe_text(finding.short_reason),
-            ]
-            if multi_host:
-                row.insert(0, host_str if idx == 0 else "")
-            table.add_row(*row)
+        for report in group:
+            port = _format_port(report)
+            service = report.target.display_service
+            if not report.findings:
+                _print_compact_row(console, width, port, service, "—", "—")
+                if manual and report.filtered_out_reason:
+                    console.print(Text(_strip_ansi(report.filtered_out_reason), style="dim"))
+                continue
 
-    console.print(table)
-    if has_any_finding:
-        console.print(
-            "[dim]Użyj -v/--verbose po linki, komendy searchsploit -m i szczegóły punktacji.[/dim]"
-        )
+            if report.target.protocol == "cve":
+                service = "—"
+            for finding in report.findings:
+                candidate = finding.candidate
+                score = f"{candidate.cvss_score:.1f}" if candidate.cvss_score is not None else "—"
+                _print_compact_row(console, width, port, service, candidate.vuln_id, score)
+                note = _version_note(finding, report.target.distro_backport)
+                if note:
+                    warning = Text(f"└─ {note}", style="yellow")
+                    console.print(Padding(warning, (0, 0, 0, indent), expand=False))
+                port = service = ""
+
+    _render_scripts_summary(reports, console)
+    summary = []
+    if not manual:
+        summary.append(_count_label(len(by_host), "host", "hosty", "hostów"))
+        summary.append(_count_label(len(reports), "usługa", "usługi", "usług"))
+    displayed = sum(len(report.findings) for report in reports)
+    summary.append(_count_label(displayed, "kandydat", "kandydatów", "kandydatów"))
+    console.print()
+    console.print(Text(" · ".join(summary), style="dim"))
 
 
 def _render_verbose(reports: list[PortReport], console: Console) -> None:
@@ -313,6 +344,9 @@ def _render_verbose(reports: list[PortReport], console: Console) -> None:
                 lines.append(f"  Dopasowanie: {_safe_text(c.version_match_detail)}")
 
             desc = _strip_ansi((c.description or c.title or "")).strip()
+            reason = _strip_ansi(finding.short_reason).strip()
+            if reason and reason != c.vuln_id and reason.removesuffix("...") not in desc:
+                lines.append(f"  Skrót: {escape(reason)}")
             if desc:
                 short_desc = desc if len(desc) <= 300 else desc[:297].rstrip() + "..."
                 lines.append(f"  Opis: {escape(short_desc)}")

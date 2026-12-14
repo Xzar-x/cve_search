@@ -20,7 +20,7 @@ from cve_search.models import (
     VersionMatchStatus,
     VulnCandidate,
 )
-from cve_search.renderer import _format_signals, _strip_ansi, render_json, render_text
+from cve_search.renderer import _strip_ansi, render_json, render_text
 
 runner = CliRunner()
 
@@ -187,25 +187,53 @@ def test_renderer_escapes_rich_markup_in_external_data() -> None:
     err_con = Console(file=err_buf, force_terminal=False, width=120)
 
     render_text([rep_with_finding, rep_empty], out_con, verbose=False, err_console=err_con)
+    assert "host[/bold]" in out_buf.getvalue()
+    assert "nginx[/red]" in out_buf.getvalue()
     render_text([rep_with_finding, rep_empty], out_con, verbose=True, err_console=err_con)
 
     assert "CVE-2024-9999" in out_buf.getvalue()
     assert "Warning [/yellow]" in err_buf.getvalue()
 
 
-def test_renderer_separates_ports_with_dashed_line() -> None:
-    rep1 = _fake_report(vuln_id="CVE-2026-123158", product="OpenSSH", version="10.6")
-    rep2 = _fake_report(vuln_id="CVE-2019-11043", product="nginx", version="1.24.0")
-    rep2.target.port = 80
-    rep2.target.service_name = "http"
+def test_renderer_groups_ports_and_counts_displayed_candidates() -> None:
+    report = _fake_report("CVE-2099-0001", "Example Web", "1.2.3")
+    report.target.port = 8080
+    for candidate_id in ("CVE-2099-0002", "CVE-2099-0003"):
+        report.findings.extend(_fake_report(candidate_id).findings)
+    report.total_candidates_evaluated = 12
+    empty = _fake_report(product="Example Admin", version="4.5.6")
+    empty.target.port = 8443
+    empty.findings = []
 
-    single_buf = StringIO()
-    render_text([rep1], Console(file=single_buf, force_terminal=False, width=100))
-    assert "┄" not in single_buf.getvalue()
+    buf = StringIO()
+    render_text([report, empty], Console(file=buf, force_terminal=False, width=80))
+    rendered = buf.getvalue()
+    assert rendered.count(report.target.host) == 1
+    assert "PORT SERVICE CANDIDATE CVSS" in " ".join(rendered.split())
+    assert "┄" not in rendered
+    assert rendered.count("8080/tcp") == 1
+    assert "Example Web 1.2.3" in rendered
+    for finding in report.findings:
+        assert finding.candidate.vuln_id in rendered
+    assert any("8443/tcp" in line and "—" in line for line in rendered.splitlines())
+    assert rendered.rstrip().endswith("1 host · 2 usługi · 3 kandydatów")
 
-    multi_buf = StringIO()
-    render_text([rep1, rep2], Console(file=multi_buf, force_terminal=False, width=100))
-    assert "┄┄┄" in multi_buf.getvalue()
+
+def test_renderer_stacks_rows_in_a_narrow_terminal() -> None:
+    report = _fake_report("CVE-2099-0001", "Example Web", "1.2.3")
+    report.target.port = 65535
+    finding = report.findings[0]
+    finding.candidate.version_match = VersionMatchStatus.MINOR_ONLY
+    finding.candidate.cvss_score = 10.0
+
+    buf = StringIO()
+    render_text([report], Console(file=buf, force_terminal=False, width=40))
+    lines = buf.getvalue().splitlines()
+    assert all(len(line) <= 40 for line in lines)
+    assert "65535/tcp  Example Web 1.2.3" in lines
+    assert "  CVE-2099-0001  CVSS 10.0" in lines
+    assert "Zgodna tylko wersja" in buf.getvalue()
+    assert lines[-1] == "1 host · 1 usługa · 1 kandydat"
 
 
 def test_renderer_marks_unverified_version_and_renders_scripts() -> None:
@@ -221,7 +249,8 @@ def test_renderer_marks_unverified_version_and_renders_scripts() -> None:
     buf = StringIO()
     render_text([rep_exact, rep_unver], Console(file=buf, force_terminal=False, width=140))
     rendered = buf.getvalue()
-    assert "[?ver]" in rendered
+    assert "Wersja niepotwierdzona" in rendered
+    assert "[?ver]" not in rendered
     assert "Podpowiedzi NSE" in rendered
     assert 'Basic realm="Zentara"' in rendered
 
@@ -272,27 +301,28 @@ def _attach_distro_backport(target: ServiceTarget, distro: str) -> ServiceTarget
     return wrapped
 
 
-def test_renderer_preserves_exact_fallback_and_lowercase_tags() -> None:
+def test_renderer_reserves_tags_and_reason_for_details() -> None:
     rep = _fake_report()
-    rep.findings[0].tags = []
-    rep.findings[0].candidate.version_match = VersionMatchStatus.EXACT
-
-    assert "[exact]" in _format_signals(rep.findings[0])
+    finding = rep.findings[0]
+    finding.tags = ["in_range", "bold", "red"]
+    finding.short_reason = "Example detail"
 
     compact_buf = StringIO()
     render_text([rep], Console(file=compact_buf, force_terminal=False, width=140), verbose=False)
-    assert "[exact]" in compact_buf.getvalue()
+    assert finding.short_reason not in compact_buf.getvalue()
+    assert "[in_range]" not in compact_buf.getvalue()
 
     # Lowercase markup-like tag names must never be eaten by Rich.
-    rep.findings[0].tags = ["in_range", "bold", "red"]
-    tag_compact_buf = StringIO()
-    tag_verbose_buf = StringIO()
-    render_text([rep], Console(file=tag_compact_buf, force_terminal=False, width=140), verbose=False)
-    render_text([rep], Console(file=tag_verbose_buf, force_terminal=False, width=140), verbose=True)
-    for rendered in (tag_compact_buf.getvalue(), tag_verbose_buf.getvalue()):
-        assert "[in_range]" in rendered
-        assert "[bold]" in rendered
-        assert "[red]" in rendered
+    verbose_buf = StringIO()
+    render_text([rep], Console(file=verbose_buf, force_terminal=False, width=140), verbose=True)
+    verbose = verbose_buf.getvalue()
+    assert "[EXACT]" in verbose
+    assert finding.short_reason in verbose
+    for tag in finding.tags:
+        assert f"[{tag}]" in verbose
+    data = json.loads(render_json([rep]))[0]["findings"][0]
+    assert data["tags"] == finding.tags
+    assert data["short_reason"] == finding.short_reason
 
 
 def test_renderer_strips_ansi_escape_sequences() -> None:
@@ -352,7 +382,7 @@ def test_renderer_shows_distro_backport_indicator_in_compact_and_verbose() -> No
 
     compact_buf = StringIO()
     render_text([rep], Console(file=compact_buf, force_terminal=False, width=140), verbose=False)
-    assert "[backport?]" in compact_buf.getvalue()
+    assert "możliwy backport" in compact_buf.getvalue().lower()
 
     verbose_buf = StringIO()
     render_text([rep], Console(file=verbose_buf, force_terminal=False, width=140), verbose=True)
@@ -432,33 +462,30 @@ def test_run_with_aggregator_calls_aclose_when_present() -> None:
     assert _run_with_aggregator(_LegacyAgg(), lambda a: a.work()) == "legacy"  # type: ignore[arg-type]
 
 
-def test_renderer_shows_host_column_for_multihost_reports() -> None:
-    rep1 = _fake_report(vuln_id="CVE-2024-1111", product="nginx", version="1.24.0")
-    rep1.target.host = "10.10.10.1"
+def test_renderer_preserves_full_ipv6_headers_and_script_labels_at_80_columns() -> None:
+    rep1 = _fake_report("CVE-2099-0001", "Example Web", "1.2.3")
+    rep1.target.host = "2001:0db8:ffff:ffff:1234:5678:9abc:def0"
     rep1.target.port = 8080
     rep1.target.service_name = "http"
     rep1.target.script_outputs = [
         ScriptOutput(script_id="http-title", output="App One"),
     ]
 
-    single_buf = StringIO()
-    render_text([rep1], Console(file=single_buf, force_terminal=False, width=140))
-    single_out = single_buf.getvalue()
-    assert "Host" not in single_out
-
-    rep2 = _fake_report(vuln_id="CVE-2024-2222", product="nginx", version="1.24.0")
-    rep2.target.host = "10.10.10.2"
+    rep2 = _fake_report("CVE-2099-0002", "Example Web", "1.2.3")
+    rep2.target.host = "2001:0db8:ffff:ffff:1234:5678:9abc:def1"
     rep2.target.port = 8080
     rep2.target.service_name = "http"
     rep2.target.script_outputs = [
         ScriptOutput(script_id="http-title", output="App Two"),
     ]
 
-    multi_buf = StringIO()
-    render_text([rep1, rep2], Console(file=multi_buf, force_terminal=False, width=140))
-    multi_out = multi_buf.getvalue()
-    assert "Host" in multi_out
-    assert "10.10.10.1" in multi_out
-    assert "10.10.10.2" in multi_out
-    assert "10.10.10.1 8080/tcp" in multi_out
-    assert "10.10.10.2 8080/tcp" in multi_out
+    buf = StringIO()
+    render_text([rep1, rep2], Console(file=buf, force_terminal=False, width=80))
+    tables, scripts = buf.getvalue().split("Podpowiedzi NSE")
+    headers = [line.split() for line in tables.splitlines() if "PORT" in line]
+    assert headers == [["PORT", "SERVICE", "CANDIDATE", "CVSS"]] * 2
+    assert tables.index(rep1.target.host) < tables.index("CVE-2099-0001")
+    assert tables.index("CVE-2099-0001") < tables.index(rep2.target.host) < tables.index("CVE-2099-0002")
+    assert tables.count("8080/tcp") == 2
+    assert f"{rep1.target.host} 8080/tcp" in scripts
+    assert f"{rep2.target.host} 8080/tcp" in scripts

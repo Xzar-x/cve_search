@@ -153,10 +153,11 @@ cve-search cache clear
 
 ## Output Indicators & Security Notes
 
-- **Version & backport indicators:**
-  - `[?ver]` — version match could not be strictly verified against structured affected ranges (verify manually before relying on it).
-  - `[~ver]` — matched on `major.minor` only.
-  - `[backport?]` — a Linux distribution package was detected (e.g., Ubuntu, Debian, RHEL, Alpine); upstream version numbers may already include backported security patches. Detailed distro notes also appear in `-v`/`--verbose` mode.
+- **Compact reports** group services under each host address. The footer counts the displayed candidates per service, including repeated IDs across services. Use `-v` for descriptions, tags and filtering details.
+- **Version and backport notes**
+  - `Wersja niepotwierdzona` — the version match could not be verified against structured affected ranges.
+  - `Zgodna tylko wersja główna i poboczna` — only the `major.minor` components match.
+  - `możliwy backport` — the distribution package may already include backported security patches.
 - **XML & terminal hardening:**
   - Nmap XML input is parsed with `defusedxml` to protect against XXE and XML entity expansion attacks.
   - ANSI escape sequences and stray control characters are stripped from untrusted Nmap banners, script outputs, and upstream descriptions before terminal rendering.
