@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from cve_search.cli import _build_scan_options, _run_with_aggregator, app, main
 from cve_search.models import (
+    ExploitRef,
     OutputFormat,
     PoCRepo,
     PortReport,
@@ -124,6 +125,48 @@ def test_verbose_numbers_only_multiple_findings_per_service() -> None:
         assert "#2 CVE-2099-0002" in text
         assert "CVE-2099-0003" in text
         assert text.count("#1") == 1
+
+
+def test_renderer_compact_and_verbose_show_best_exploit_and_poc_links() -> None:
+    report = _fake_report("CVE-2019-11043", "nginx", "1.24.0")
+    candidate = report.findings[0].candidate
+    candidate.exploits = [
+        ExploitRef(
+            source="metasploit",
+            exploit_id="msf-1",
+            title="MSF module",
+            url="https://example.com/msf",
+            verified=False,
+        ),
+        ExploitRef(
+            source="exploit-db",
+            exploit_id="47553",
+            title="PHP-FPM + Nginx RCE",
+            url="https://www.exploit-db.com/exploits/47553",
+            verified=True,
+        ),
+    ]
+    candidate.poc_repos = [
+        PoCRepo(
+            full_name="user/low-stars",
+            url="https://github.com/user/low-stars",
+            stars=12,
+        ),
+        PoCRepo(
+            full_name="neex/phuip-fpizdam",
+            url="https://github.com/neex/phuip-fpizdam",
+            stars=1837,
+        ),
+    ]
+
+    for level in (0, 1):
+        buf = StringIO()
+        render_text([report], Console(file=buf, force_terminal=False, width=100), verbose=level)
+        out = buf.getvalue()
+        assert "https://www.exploit-db.com/exploits/47553 (searchsploit -m 47553)" in out
+        assert "https://github.com/neex/phuip-fpizdam (★1837)" in out
+        assert "https://example.com/msf" not in out
+        assert "https://github.com/user/low-stars" not in out
 
 
 def test_cli_lookup_product_version_json() -> None:

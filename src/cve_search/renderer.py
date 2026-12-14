@@ -12,7 +12,14 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from cve_search.models import PortReport, ScoredFinding, VersionMatchStatus
+from cve_search.models import (
+    ExploitRef,
+    PoCRepo,
+    PortReport,
+    ScoredFinding,
+    VersionMatchStatus,
+    VulnCandidate,
+)
 
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b\[[0-9;?]*[ -/]*[@-~]"
@@ -274,6 +281,38 @@ def _group_by_host(reports: list[PortReport]) -> dict[str, list[PortReport]]:
     return by_host
 
 
+def _exploit_priority(exp: ExploitRef) -> tuple[int, int, int]:
+    source_rank = {"exploit-db": 0, "metasploit": 1}.get(exp.source, 2)
+    return (0 if exp.verified else 1, source_rank, 0 if exp.url else 1)
+
+
+def _format_exploit_link(exp: ExploitRef) -> str:
+    url = _strip_ansi(exp.url).strip()
+    exploit_id = _strip_ansi(exp.exploit_id).strip()
+    if exp.source == "exploit-db" and exploit_id:
+        cmd = f"searchsploit -m {exploit_id}"
+        return f"{url} ({cmd})" if url else cmd
+    if url:
+        return url
+    return _strip_ansi(exp.title or exploit_id).strip()
+
+
+def _best_action_links(candidate: VulnCandidate) -> list[tuple[str, str]]:
+    """Return the best-matched exploit and GitHub PoC link for compact/summary views."""
+    links: list[tuple[str, str]] = []
+    if candidate.exploits:
+        best_exploit = min(candidate.exploits, key=_exploit_priority)
+        formatted = _format_exploit_link(best_exploit)
+        if formatted:
+            links.append(("Exploit", formatted))
+    if candidate.poc_repos:
+        best_poc: PoCRepo = max(candidate.poc_repos, key=lambda p: p.stars)
+        poc_target = _strip_ansi(best_poc.url or best_poc.full_name).strip()
+        if poc_target:
+            links.append(("PoC", f"{poc_target} (★{best_poc.stars})"))
+    return links
+
+
 def _render_compact(reports: list[PortReport], console: Console) -> None:
     by_host = _group_by_host(reports)
     service_width = 28
@@ -322,6 +361,9 @@ def _render_compact(reports: list[PortReport], console: Console) -> None:
                 if note:
                     warning = Text(f"└─ {note}", style="yellow")
                     console.print(Padding(warning, (0, 0, 0, indent), expand=False))
+                for label, value in _best_action_links(candidate):
+                    link_line = Text.assemble(("└─ ", "dim"), (f"{label}: ", "cyan"), value)
+                    console.print(Padding(link_line, (0, 0, 0, indent), expand=False))
                 port = service = ""
 
     _render_scripts_summary(reports, console)
@@ -369,6 +411,9 @@ def _render_finding_summary(
         console.print(Padding(Text(summary), (0, 0, 0, 2), expand=False))
     if finding.tags:
         _print_preview(console, " ".join(f"[{tag}]" for tag in finding.tags), "magenta")
+    for label, value in _best_action_links(candidate):
+        link_line = Text.assemble((f"{label}: ", "cyan"), value)
+        console.print(Padding(link_line, (0, 0, 0, 2), expand=False))
 
 
 def _render_verbose(reports: list[PortReport], console: Console) -> None:
