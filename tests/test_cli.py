@@ -200,6 +200,8 @@ def test_renderer_groups_ports_and_counts_displayed_candidates() -> None:
     report.target.port = 8080
     for candidate_id in ("CVE-2099-0002", "CVE-2099-0003"):
         report.findings.extend(_fake_report(candidate_id).findings)
+    report.findings[1].candidate.version_match = VersionMatchStatus.IN_RANGE
+    report.findings[2].candidate.version_match = VersionMatchStatus.UNVERIFIED
     report.total_candidates_evaluated = 12
     empty = _fake_report(product="Example Admin", version="4.5.6")
     empty.target.port = 8443
@@ -213,8 +215,11 @@ def test_renderer_groups_ports_and_counts_displayed_candidates() -> None:
     assert "┄" not in rendered
     assert rendered.count("8080/tcp") == 1
     assert "Example Web 1.2.3" in rendered
-    for finding in report.findings:
-        assert finding.candidate.vuln_id in rendered
+    assert "CVE-2099-0001 ✓" in rendered
+    assert "CVE-2099-0002 ✓" in rendered
+    assert "CVE-2099-0003" in rendered
+    assert "CVE-2099-0003 ✓" not in rendered
+    assert "✓ Dopasowanie wersji" in rendered
     assert any("8443/tcp" in line and "—" in line for line in rendered.splitlines())
     assert rendered.rstrip().endswith("1 host · 2 usługi · 3 kandydatów")
 
@@ -233,6 +238,7 @@ def test_renderer_stacks_rows_in_a_narrow_terminal() -> None:
     assert "65535/tcp  Example Web 1.2.3" in lines
     assert "  CVE-2099-0001  CVSS 10.0" in lines
     assert "Zgodna tylko wersja" in buf.getvalue()
+    assert "✓" not in buf.getvalue()
     assert lines[-1] == "1 host · 1 usługa · 1 kandydat"
 
 
@@ -383,6 +389,7 @@ def test_renderer_shows_distro_backport_indicator_in_compact_and_verbose() -> No
     compact_buf = StringIO()
     render_text([rep], Console(file=compact_buf, force_terminal=False, width=140), verbose=False)
     assert "możliwy backport" in compact_buf.getvalue().lower()
+    assert "✓" not in compact_buf.getvalue()
 
     verbose_buf = StringIO()
     render_text([rep], Console(file=verbose_buf, force_terminal=False, width=140), verbose=True)

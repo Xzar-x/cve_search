@@ -190,9 +190,10 @@ def _render_scripts_summary(
 
 _MIN_TABLE_WIDTH = 50
 _PORT_WIDTH = 9  # 65535/tcp
-_CANDIDATE_WIDTH = 17
+_CANDIDATE_WIDTH = 19  # Identifier plus space and version match marker
 _CVSS_WIDTH = 4
 _COLUMN_GAP = 2
+_VERSION_MATCH_MARKER = "✓"
 
 
 def _print_compact_row(
@@ -204,11 +205,14 @@ def _print_compact_row(
     cvss: str,
     *,
     header: bool = False,
+    version_matches: bool = False,
 ) -> None:
     """Keep columns aligned across hosts, leaving notes free to span the full row."""
     port_cell = Text(_strip_ansi(port), style="cyan")
     service_cell = Text(_strip_ansi(service))
     candidate_cell = Text(_strip_ansi(candidate), style="dim" if candidate == "—" else "bold")
+    if version_matches:
+        candidate_cell.append(f" {_VERSION_MATCH_MARKER}", style="green")
     cvss_cell = Text(cvss, style="dim" if cvss == "—" else "")
 
     if width < _MIN_TABLE_WIDTH:
@@ -265,6 +269,7 @@ def _render_compact(reports: list[PortReport], console: Console) -> None:
     width = min(console.width, fixed_width + service_width)
     manual = reports[0].target.state == "manual"
     indent = _PORT_WIDTH + _COLUMN_GAP if width >= _MIN_TABLE_WIDTH else 2
+    has_version_match = False
     for index, (host, group) in enumerate(by_host.items()):
         if index:
             console.print()
@@ -287,7 +292,20 @@ def _render_compact(reports: list[PortReport], console: Console) -> None:
             for finding in report.findings:
                 candidate = finding.candidate
                 score = f"{candidate.cvss_score:.1f}" if candidate.cvss_score is not None else "—"
-                _print_compact_row(console, width, port, service, candidate.vuln_id, score)
+                version_matches = not report.target.distro_backport and candidate.version_match in (
+                    VersionMatchStatus.EXACT,
+                    VersionMatchStatus.IN_RANGE,
+                )
+                has_version_match = has_version_match or version_matches
+                _print_compact_row(
+                    console,
+                    width,
+                    port,
+                    service,
+                    candidate.vuln_id,
+                    score,
+                    version_matches=version_matches,
+                )
                 note = _version_note(finding, report.target.distro_backport)
                 if note:
                     warning = Text(f"└─ {note}", style="yellow")
@@ -302,6 +320,9 @@ def _render_compact(reports: list[PortReport], console: Console) -> None:
     displayed = sum(len(report.findings) for report in reports)
     summary.append(_count_label(displayed, "kandydat", "kandydatów", "kandydatów"))
     console.print()
+    if has_version_match:
+        legend = Text.assemble((_VERSION_MATCH_MARKER, "green"), (" Dopasowanie wersji", "dim"))
+        console.print(legend)
     console.print(Text(" · ".join(summary), style="dim"))
 
 

@@ -155,6 +155,7 @@ cve-search cache clear
 
 - **Compact reports** group services under each host address. The footer counts the displayed candidates per service, including repeated IDs across services. Use `-v` for descriptions, tags and filtering details.
 - **Version and backport notes**
+  - `✓` — the reported version matches an exact version or an affected range in the source data. A possible backport takes precedence in the compact view.
   - `Wersja niepotwierdzona` — the version match could not be verified against structured affected ranges.
   - `Zgodna tylko wersja główna i poboczna` — only the `major.minor` components match.
   - `możliwy backport` — the distribution package may already include backported security patches.
