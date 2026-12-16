@@ -21,6 +21,10 @@ from cve_search.version_matcher import match_searchsploit_title
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
 _CVE_NUMERIC_RE = re.compile(r"\d{4}-\d{4,}")
 _MAJOR_MINOR_RE = re.compile(r"^(\d+\.\d+)")
+# Vendor/OS words too broad to search alone (would match unrelated products).
+_GENERIC_VENDOR_TERMS = frozenset(
+    {"microsoft", "windows", "oracle", "ibm", "cisco", "google", "gnu", "linux"}
+)
 
 
 class SearchSploitClient:
@@ -141,7 +145,7 @@ class SearchSploitClient:
         product_terms = [t for t in product.strip().split() if t and not t.startswith("-")]
         if product_terms:
             _add(product_terms)
-            if len(product_terms) > 1:
+            if len(product_terms) > 1 and product_terms[0].lower() not in _GENERIC_VENDOR_TERMS:
                 _add([product_terms[0]])
 
         if target is not None:

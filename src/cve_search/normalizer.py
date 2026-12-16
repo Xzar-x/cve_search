@@ -71,6 +71,8 @@ _VERSION_CLEAN_RE = re.compile(
     r"^v?(\d+(?:\.\d+)*(?:(?:[-_.]?(?:rc|alpha|beta|dev|p)\d*|[-_.][ab]\d+)|[a-z])?)(?![a-zA-Z])",
     re.IGNORECASE,
 )
+# Nmap platform-qualified versions, e.g. OpenSSH "for_Windows_9.5".
+_PLATFORM_VERSION_PREFIX_RE = re.compile(r"^for[_ ]windows[_ ]+", re.IGNORECASE)
 _OPENSSH_PATCH_RE = re.compile(r"^(\d+(?:\.\d+)*)(p\d+)$", re.IGNORECASE)
 _CVE_ID_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
 _QUERY_SPLIT_RE = re.compile(r"^(.*?)(?:\s+|/)(v?\d+(?:\.\d+)*(?:.*)?)$")
@@ -148,7 +150,7 @@ def clean_version_string(raw: str) -> str:
     """Strip distribution suffixes and parenthetical metadata from a version string."""
     if not raw:
         return ""
-    candidate = raw.strip()
+    candidate = _PLATFORM_VERSION_PREFIX_RE.sub("", raw.strip())
     match = _VERSION_CLEAN_RE.match(candidate)
     if not match:
         return ""
