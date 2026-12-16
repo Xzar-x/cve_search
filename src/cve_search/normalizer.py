@@ -47,6 +47,22 @@ PRODUCT_ALIASES: dict[str, list[tuple[str, str]]] = {
     "elasticsearch": [("elastic", "elasticsearch")],
     "wordpress": [("wordpress", "wordpress")],
     "drupal": [("drupal", "drupal")],
+    "gitea": [("gitea", "gitea"), ("go-gitea", "gitea")],
+    "go-gitea:gitea": [("gitea", "gitea"), ("go-gitea", "gitea")],
+    "gogs": [("gogs", "gogs")],
+    "joomla": [("joomla", "joomla\\!"), ("joomla", "joomla")],
+    "joomla!": [("joomla", "joomla\\!"), ("joomla", "joomla")],
+    "sonarqube": [("sonarsource", "sonarqube")],
+    "harbor": [("linuxfoundation", "harbor"), ("goharbor", "harbor")],
+    "keycloak": [("redhat", "keycloak"), ("keycloak", "keycloak")],
+    "nextcloud": [("nextcloud", "nextcloud_server"), ("nextcloud", "nextcloud")],
+    "metabase": [("metabase", "metabase")],
+    "kibana": [("elastic", "kibana")],
+    "ghost": [("ghost", "ghost")],
+    "prometheus": [("prometheus", "prometheus")],
+    "roundcube": [("roundcube", "webmail")],
+    "phpmyadmin": [("phpmyadmin", "phpmyadmin")],
+    "minio": [("minio", "minio")],
     "docker": [("docker", "docker")],
     "sudo": [("sudo_project", "sudo")],
 }
@@ -58,6 +74,38 @@ _VERSION_CLEAN_RE = re.compile(
 _OPENSSH_PATCH_RE = re.compile(r"^(\d+(?:\.\d+)*)(p\d+)$", re.IGNORECASE)
 _CVE_ID_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
 _QUERY_SPLIT_RE = re.compile(r"^(.*?)(?:\s+|/)(v?\d+(?:\.\d+)*(?:.*)?)$")
+
+_GENERIC_HTTP_RUNTIME_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^golang\s+net/http(?:\s+server)?$"),
+    re.compile(r"^(?:python\s+)?(?:simplehttpserver|basehttpserver|http\.server)$"),
+    re.compile(r"^werkzeug(?:\s+httpd)?$"),
+    re.compile(r"^gunicorn$"),
+    re.compile(r"^uvicorn$"),
+    re.compile(r"^node\.js(?:\s+express\s+framework)?$"),
+    re.compile(r"^express(?:\s+framework)?$"),
+    re.compile(r"^tornado(?:\s+httpd)?$"),
+    re.compile(r"^waitress$"),
+    re.compile(r"^kestrel$"),
+    re.compile(r"^(?:generic\s+)?http\s+server$"),
+)
+
+
+def is_generic_http_runtime(product: str) -> bool:
+    """Return True if product matches a known generic HTTP transport/runtime name."""
+    cleaned = (product or "").strip().lower()
+    if not cleaned:
+        return False
+    return any(pattern.fullmatch(cleaned) for pattern in _GENERIC_HTTP_RUNTIME_PATTERNS)
+
+
+def is_generic_unversioned_runtime(target: ServiceTarget) -> bool:
+    """Return True for non-manual unversioned targets whose product is a generic HTTP runtime."""
+    if target.state == "manual":
+        return False
+    if target.clean_version or clean_version_string(target.raw_version):
+        return False
+    product = target.raw_product or target.canonical_product.replace("_", " ")
+    return is_generic_http_runtime(product)
 
 _DISTRO_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Ubuntu", re.compile(r"ubuntu", re.IGNORECASE)),

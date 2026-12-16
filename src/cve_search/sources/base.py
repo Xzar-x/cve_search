@@ -1,8 +1,11 @@
 """Shared source contracts, NVD/CVE5 schema parsers, and cache serialization helpers."""
 
+import asyncio
+from collections.abc import Awaitable, Callable
+import copy
 from dataclasses import dataclass, field
 import re
-from typing import Any
+from typing import Any, TypeVar
 
 from cve_search.models import (
     ExploitRef,
@@ -15,6 +18,57 @@ from cve_search.normalizer import parse_cpe
 
 _EDB_URL_RE = re.compile(r"exploit-db\.com/exploits/(\d+)", re.IGNORECASE)
 _CWE_RE = re.compile(r"CWE-\d+", re.IGNORECASE)
+_T = TypeVar("_T")
+
+
+@dataclass(slots=True)
+class _FlightState:
+    """Internal state tracking an active singleflight task and number of active waiters."""
+
+    task: asyncio.Task[Any]
+    waiters: int = 1
+
+
+class AsyncSingleFlight:
+    """Coalesce concurrent in-flight async calls for the same key and clone results per caller."""
+
+    def __init__(self) -> None:
+        self._flights: dict[Any, _FlightState] = {}
+
+    async def do(
+        self,
+        key: Any,
+        fn: Callable[[], Awaitable[_T]],
+        clone: Callable[[_T], _T] = copy.deepcopy,
+    ) -> _T:
+        """Execute `fn` once for concurrent callers sharing `key`, returning isolated clones."""
+        state = self._flights.get(key)
+        if state is None:
+            async def _runner() -> _T:
+                try:
+                    return await fn()
+                finally:
+                    if self._flights.get(key) is state:
+                        self._flights.pop(key, None)
+
+            task: asyncio.Task[Any] = asyncio.create_task(_runner())
+            task.add_done_callback(
+                lambda t: t.exception() if not t.cancelled() else None
+            )
+            state = _FlightState(task=task, waiters=1)
+            self._flights[key] = state
+        else:
+            state.waiters += 1
+
+        try:
+            result = await asyncio.shield(state.task)
+            return clone(result)
+        finally:
+            state.waiters -= 1
+            if state.waiters <= 0 and not state.task.done():
+                if self._flights.get(key) is state:
+                    self._flights.pop(key, None)
+                state.task.cancel()
 
 
 @dataclass(slots=True)

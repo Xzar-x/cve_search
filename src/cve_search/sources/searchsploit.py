@@ -10,7 +10,12 @@ from typing import Any
 from cve_search.cache import SqliteCache
 from cve_search.config import DEFAULT_SEARCHSPLOIT_TIMEOUT
 from cve_search.models import ExploitRef, ServiceTarget, VersionMatchStatus, VulnCandidate
-from cve_search.sources.base import SourceResult, dict_to_exploit, exploit_to_dict
+from cve_search.sources.base import (
+    AsyncSingleFlight,
+    SourceResult,
+    dict_to_exploit,
+    exploit_to_dict,
+)
 from cve_search.version_matcher import match_searchsploit_title
 
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
@@ -30,52 +35,63 @@ class SearchSploitClient:
         self.timeout = timeout
         self.cache = cache
         self.no_cache = no_cache
+        self._singleflight = AsyncSingleFlight()
 
     async def _run_searchsploit(
         self,
         terms: list[str],
         warnings: list[str],
     ) -> dict[str, Any] | None:
-        if shutil.which("searchsploit") is None:
-            msg = "Brak narzędzia 'searchsploit' w PATH — pominięto lokalną bazę Exploit-DB."
-            if msg not in warnings:
-                warnings.append(msg)
-            return None
+        async def _exec() -> tuple[dict[str, Any] | None, list[str]]:
+            local_warnings: list[str] = []
+            if shutil.which("searchsploit") is None:
+                local_warnings.append(
+                    "Brak narzędzia 'searchsploit' w PATH — pominięto lokalną bazę Exploit-DB."
+                )
+                return None, local_warnings
 
-        proc = await asyncio.create_subprocess_exec(
-            "searchsploit",
-            "-j",
-            *terms,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=self.timeout,
+            proc = await asyncio.create_subprocess_exec(
+                "searchsploit",
+                "-j",
+                *terms,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
-        except (TimeoutError, asyncio.TimeoutError):
-            proc.kill()
-            await proc.wait()
-            warnings.append(
-                f"Przekroczono limit czasu ({self.timeout}s) dla searchsploit {' '.join(terms)}."
-            )
-            return None
+            try:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                    proc.communicate(),
+                    timeout=self.timeout,
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                proc.kill()
+                await proc.wait()
+                local_warnings.append(
+                    f"Przekroczono limit czasu ({self.timeout}s) dla searchsploit {' '.join(terms)}."
+                )
+                return None, local_warnings
 
-        if proc.returncode != 0:
-            err = stderr_bytes.decode("utf-8", errors="replace").strip()
-            warnings.append(err or f"searchsploit zakończył się kodem {proc.returncode}.")
-            return None
+            if proc.returncode != 0:
+                err = stderr_bytes.decode("utf-8", errors="replace").strip()
+                local_warnings.append(
+                    err or f"searchsploit zakończył się kodem {proc.returncode}."
+                )
+                return None, local_warnings
 
-        raw_out = stdout_bytes.decode("utf-8", errors="replace").strip()
-        if not raw_out:
-            return None
-        try:
-            data = json.loads(raw_out)
-        except json.JSONDecodeError:
-            warnings.append("searchsploit zwrócił niepoprawny JSON.")
-            return None
-        return data if isinstance(data, dict) else None
+            raw_out = stdout_bytes.decode("utf-8", errors="replace").strip()
+            if not raw_out:
+                return None, local_warnings
+            try:
+                data = json.loads(raw_out)
+            except json.JSONDecodeError:
+                local_warnings.append("searchsploit zwrócił niepoprawny JSON.")
+                return None, local_warnings
+            return (data if isinstance(data, dict) else None), local_warnings
+
+        data, cmd_warnings = await self._singleflight.do(("cmd", tuple(terms)), _exec)
+        for w in cmd_warnings:
+            if w not in warnings:
+                warnings.append(w)
+        return data
 
     @staticmethod
     def _row_to_exploit_ref(row: dict[str, Any]) -> ExploitRef:
@@ -268,16 +284,25 @@ class SearchSploitClient:
         numeric_part = re.sub(r"^CVE-", "", canonical_cve, flags=re.IGNORECASE)
         if not _CVE_NUMERIC_RE.fullmatch(numeric_part):
             return [], warnings
-        data = await self._run_searchsploit(["--cve", numeric_part], warnings)
-        if not data:
-            return [], list(dict.fromkeys(warnings))
 
-        exploits: list[ExploitRef] = []
-        for row in data.get("RESULTS_EXPLOIT") or []:
-            if isinstance(row, dict):
-                exploits.append(self._row_to_exploit_ref(row))
+        async def _fetch() -> tuple[list[ExploitRef], list[str]]:
+            local_warnings: list[str] = []
+            data = await self._run_searchsploit(["--cve", numeric_part], local_warnings)
+            if not data:
+                return [], list(dict.fromkeys(local_warnings))
 
-        if self.cache is not None and not self.no_cache:
-            self.cache.set("edb_cve", canonical_cve, [exploit_to_dict(e) for e in exploits])
+            exploits: list[ExploitRef] = []
+            for row in data.get("RESULTS_EXPLOIT") or []:
+                if isinstance(row, dict):
+                    exploits.append(self._row_to_exploit_ref(row))
 
+            if self.cache is not None and not self.no_cache:
+                self.cache.set("edb_cve", canonical_cve, [exploit_to_dict(e) for e in exploits])
+
+            return exploits, list(dict.fromkeys(local_warnings))
+
+        exploits, fetch_warnings = await self._singleflight.do(("cve", canonical_cve), _fetch)
+        for w in fetch_warnings:
+            if w not in warnings:
+                warnings.append(w)
         return exploits, list(dict.fromkeys(warnings))

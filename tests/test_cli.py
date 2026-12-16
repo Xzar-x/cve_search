@@ -307,13 +307,18 @@ def test_renderer_groups_ports_and_counts_displayed_candidates() -> None:
     assert rendered.count(report.target.host) == 1
     assert "PORT SERVICE CANDIDATE CVSS" in " ".join(rendered.split())
     assert "┄" not in rendered
-    assert rendered.count("8080/tcp") == 1
+    assert rendered.count("8080/tcp") == 2
+    assert "Potwierdzone dopasowania wersji (✓)" in rendered
+    upper, lower = rendered.split("Potwierdzone dopasowania wersji (✓)")
+    assert upper.count("8080/tcp") == 1
+    assert lower.count("8080/tcp") == 1
+    assert "CVE-2099-0003" in upper
+    assert "8443/tcp" in upper
+    assert "CVE-2099-0001 ✓" in lower
+    assert "CVE-2099-0002 ✓" in lower
     assert "Example Web 1.2.3" in rendered
-    assert "CVE-2099-0001 ✓" in rendered
-    assert "CVE-2099-0002 ✓" in rendered
-    assert "CVE-2099-0003" in rendered
     assert "CVE-2099-0003 ✓" not in rendered
-    assert "✓ Dopasowanie wersji" in rendered
+    assert "✓ Dopasowanie wersji (2)" in rendered
     assert any("8443/tcp" in line and "—" in line for line in rendered.splitlines())
     assert rendered.rstrip().endswith("1 host · 2 usługi · 3 kandydatów")
 
@@ -507,6 +512,7 @@ def test_build_scan_options_helper() -> None:
     assert default_opts.verbose == 0
     assert default_opts.output_format == OutputFormat.TEXT
     assert default_opts.github_top == 3
+    assert default_opts.http_probe is True
 
     custom_opts = _build_scan_options(
         top_n=5,
@@ -518,6 +524,7 @@ def test_build_scan_options_helper() -> None:
         verbose=2,
         json_output=True,
         github_top=10,
+        http_probe=False,
     )
     assert custom_opts.top_n == 5
     assert custom_opts.min_cvss == 7.5
@@ -528,6 +535,7 @@ def test_build_scan_options_helper() -> None:
     assert custom_opts.verbose == 2
     assert custom_opts.output_format == OutputFormat.JSON
     assert custom_opts.github_top == 10
+    assert custom_opts.http_probe is False
 
 
 def test_run_with_aggregator_calls_aclose_when_present() -> None:
@@ -591,3 +599,231 @@ def test_renderer_preserves_full_ipv6_headers_and_script_labels_at_80_columns() 
     assert tables.count("8080/tcp") == 2
     assert f"{rep1.target.host} 8080/tcp" in scripts
     assert f"{rep2.target.host} 8080/tcp" in scripts
+
+
+def test_renderer_groups_multi_port_scan_and_aligns_tree_indent() -> None:
+    rpc_ports = [135, 49664, 49665, 49666, 49667, 49668, 49669, 49670, 49671]
+    http_ports = [5985, 5986, 47001]
+
+    reports: list[PortReport] = []
+    for p in rpc_ports:
+        t = ServiceTarget(
+            host="10.0.0.1",
+            port=p,
+            protocol="tcp",
+            state="open",
+            service_name="msrpc",
+            raw_product="ExampleRPC",
+            raw_version="",
+        )
+        reports.append(PortReport(target=t, findings=[]))
+
+    for p in http_ports:
+        rep = _fake_report("CVE-2099-0002", "ExampleHTTPAPI", "2.0")
+        rep.target.host = "10.0.0.1"
+        rep.target.port = p
+        rep.target.service_name = "http"
+        rep.findings[0].candidate.version_match = VersionMatchStatus.UNVERIFIED
+        reports.append(rep)
+
+    confirmed_rep = _fake_report("CVE-2099-0001", "ExampleWeb", "1.2.3")
+    confirmed_rep.target.host = "10.0.0.1"
+    confirmed_rep.target.port = 8080
+    confirmed_rep.target.service_name = "http"
+    confirmed_rep.findings[0].candidate.version_match = VersionMatchStatus.EXACT
+    reports.append(confirmed_rep)
+
+    buf = StringIO()
+    render_text(reports, Console(file=buf, force_terminal=False, width=100))
+    rendered = buf.getvalue()
+
+    assert "135, 49664-49671/tcp" in rendered
+    assert "5985-5986, 47001/tcp" in rendered
+    assert "8080/tcp" in rendered
+    assert "Potwierdzone dopasowania wersji (✓)" in rendered
+    assert rendered.index("135, 49664-49671/tcp") < rendered.index("Potwierdzone dopasowania wersji (✓)")
+    assert rendered.index("5985-5986, 47001/tcp") < rendered.index("Potwierdzone dopasowania wersji (✓)")
+    assert rendered.index("Potwierdzone dopasowania wersji (✓)") < rendered.index("8080/tcp")
+    assert rendered.index("8080/tcp") < rendered.index("✓ Dopasowanie wersji (1)")
+    assert rendered.rstrip().endswith("1 host · 13 usług (3 grupy) · 2 kandydatów")
+
+    lines = rendered.splitlines()
+    svc_line = next(ln for ln in lines if "5985-5986, 47001/tcp" in ln)
+    tree_line = next(ln for ln in lines if "└─ Wersja niepotwierdzona" in ln)
+    assert svc_line.index("ExampleHTTPAPI 2.0") == tree_line.index("└─")
+
+    json_items = json.loads(render_json(reports))
+    assert len(json_items) == 13
+    assert [item["port"] for item in json_items] == [*rpc_ports, *http_ports, 8080]
+
+
+def test_renderer_omits_divider_for_homogeneous_sections_and_lookup() -> None:
+    unconf = _fake_report("CVE-2099-0002", "ExampleHTTPAPI", "2.0")
+    unconf.target.port = 80
+    unconf.findings[0].candidate.version_match = VersionMatchStatus.UNVERIFIED
+    empty = _fake_report(product="ExampleRPC", version="")
+    empty.target.port = 135
+    empty.findings = []
+
+    buf_unconf = StringIO()
+    render_text([unconf, empty], Console(file=buf_unconf, force_terminal=False, width=90))
+    assert "Potwierdzone dopasowania wersji" not in buf_unconf.getvalue()
+
+    conf = _fake_report("CVE-2099-0001", "ExampleWeb", "1.2.3")
+    conf.target.port = 8080
+    conf.findings[0].candidate.version_match = VersionMatchStatus.EXACT
+
+    buf_conf = StringIO()
+    render_text([conf], Console(file=buf_conf, force_terminal=False, width=90))
+    assert "Potwierdzone dopasowania wersji" not in buf_conf.getvalue()
+
+    lookup_rep = _fake_report("CVE-2099-0001", "CVE-2099-0001", "")
+    lookup_rep.target = ServiceTarget(
+        host="manual",
+        port=0,
+        protocol="cve",
+        state="manual",
+        service_name="cve",
+        raw_product="CVE-2099-0001",
+        raw_version="",
+    )
+    lookup_rep.findings[0].candidate.version_match = VersionMatchStatus.UNVERIFIED
+    buf_lookup = StringIO()
+    render_text([lookup_rep], Console(file=buf_lookup, force_terminal=False, width=90))
+    assert "Potwierdzone dopasowania wersji" not in buf_lookup.getvalue()
+
+
+def test_renderer_verbose_and_full_group_ports_and_nse_scripts() -> None:
+    rep_a = _fake_report("CVE-2099-0002", "ExampleHTTPAPI", "2.0")
+    rep_a.target.host = "10.0.0.1"
+    rep_a.target.port = 5985
+    rep_a.target.service_name = "http"
+    rep_a.target.script_outputs = [ScriptOutput(script_id="http-title", output="WinRM")]
+    rep_a.findings[0].candidate.version_match = VersionMatchStatus.UNVERIFIED
+
+    rep_b = _fake_report("CVE-2099-0002", "ExampleHTTPAPI", "2.0")
+    rep_b.target.host = "10.0.0.1"
+    rep_b.target.port = 5986
+    rep_b.target.service_name = "http"
+    rep_b.target.script_outputs = [ScriptOutput(script_id="http-title", output="WinRM")]
+    rep_b.findings[0].candidate.version_match = VersionMatchStatus.UNVERIFIED
+
+    rep_c = _fake_report("CVE-2099-0002", "ExampleHTTPAPI", "2.0")
+    rep_c.target.host = "10.0.0.1"
+    rep_c.target.port = 47001
+    rep_c.target.service_name = "http"
+    rep_c.target.script_outputs = [ScriptOutput(script_id="http-title", output="Custom Page")]
+    rep_c.findings[0].candidate.version_match = VersionMatchStatus.UNVERIFIED
+
+    rep_conf = _fake_report("CVE-2099-0001", "ExampleWeb", "1.2.3")
+    rep_conf.target.host = "10.0.0.1"
+    rep_conf.target.port = 8080
+    rep_conf.target.service_name = "http"
+    rep_conf.findings[0].candidate.version_match = VersionMatchStatus.EXACT
+
+    reports = [rep_a, rep_b, rep_c, rep_conf]
+
+    # -v groups 5985-5986/tcp (same NSE output), keeps 47001/tcp separate (different NSE output),
+    # and puts confirmed 8080/tcp after the confirmed section divider
+    buf_v = StringIO()
+    render_text(reports, Console(file=buf_v, force_terminal=False, width=100), verbose=1)
+    out_v = buf_v.getvalue()
+    assert "5985-5986/tcp" in out_v
+    assert "47001/tcp" in out_v
+    assert "Potwierdzone dopasowania wersji (✓)" in out_v
+    assert out_v.index("5985-5986/tcp") < out_v.index("Potwierdzone dopasowania wersji (✓)")
+    assert out_v.index("Potwierdzone dopasowania wersji (✓)") < out_v.index("8080/tcp")
+
+    # -vv groups all 3 identical vulnerability panels (5985-5986, 47001/tcp) and groups identical scripts in summary
+    buf_vv = StringIO()
+    render_text(reports, Console(file=buf_vv, force_terminal=False, width=100), verbose=2)
+    out_vv = buf_vv.getvalue()
+    panels_vv, scripts_vv = out_vv.split("Podpowiedzi NSE")
+    assert "5985-5986, 47001/tcp" in panels_vv
+    assert panels_vv.index("5985-5986, 47001/tcp") < panels_vv.index("Potwierdzone dopasowania wersji (✓)")
+    assert panels_vv.index("Potwierdzone dopasowania wersji (✓)") < panels_vv.index("8080/tcp")
+    assert "5985-5986/tcp — http (ExampleHTTPAPI 2.0)" in scripts_vv
+    assert "47001/tcp — http (ExampleHTTPAPI 2.0)" in scripts_vv
+
+
+def test_renderer_long_port_list_wraps_cleanly_and_narrow_terminal_stays_bounded() -> None:
+    non_contiguous = [1001, 1003, 1005, 1007, 1009, 1011, 1013, 1015, 1017]
+    reports: list[PortReport] = []
+    for p in non_contiguous:
+        rep = _fake_report("CVE-2099-0002", "ExampleService", "1.0")
+        rep.target.host = "10.0.0.1"
+        rep.target.port = p
+        rep.findings[0].candidate.version_match = VersionMatchStatus.UNVERIFIED
+        reports.append(rep)
+
+    buf_80 = StringIO()
+    render_text(reports, Console(file=buf_80, force_terminal=False, width=80))
+    lines_80 = buf_80.getvalue().splitlines()
+    assert all(len(line) <= 80 for line in lines_80)
+    svc_line = next(ln for ln in lines_80 if "ExampleService 1.0" in ln)
+    tree_line = next(ln for ln in lines_80 if "└─ Wersja niepotwierdzona" in ln)
+    # _MAX_PORT_WIDTH (26) + _COLUMN_GAP (2) == 28
+    assert svc_line.index("ExampleService 1.0") == 28
+    assert tree_line.index("└─") == 28
+
+    buf_40 = StringIO()
+    render_text(reports, Console(file=buf_40, force_terminal=False, width=40))
+    lines_40 = buf_40.getvalue().splitlines()
+    assert all(len(line) <= 40 for line in lines_40)
+    tree_line_40 = next(ln for ln in lines_40 if "└─ Wersja niepotwierdzona" in ln)
+    assert tree_line_40.index("└─") == 2
+
+
+def test_cli_scan_http_probe_flag_and_parse_passive_only() -> None:
+    xml_http = """<nmaprun>
+      <host>
+        <status state="up"/>
+        <address addr="10.10.10.10" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="3000">
+            <state state="open"/>
+            <service name="http" product="Golang net/http server"/>
+            <script id="http-headers" output="Set-Cookie: i_like_gitea=abc; Path=/"/>
+          </port>
+        </ports>
+      </host>
+    </nmaprun>"""
+
+    seen_targets_in_agg: list[list[ServiceTarget]] = []
+
+    async def _fake_analyze(self, targets: list[ServiceTarget], options) -> list[PortReport]:
+        seen_targets_in_agg.append(list(targets))
+        return [PortReport(target=t, findings=[]) for t in targets]
+
+    async def _fake_fp(targets: list[ServiceTarget]) -> list[ServiceTarget]:
+        for t in targets:
+            if t.port == 3000:
+                t.raw_product = "Gitea"
+                t.raw_version = "1.21.0"
+        return targets
+
+    with (
+        patch("cve_search.cli.run_nmap_scan", new=AsyncMock(return_value=xml_http)),
+        patch("cve_search.cli.fingerprint_http_targets", new=AsyncMock(side_effect=_fake_fp)) as fp_mock,
+        patch("cve_search.cli.CveAggregator.analyze_targets", new=_fake_analyze),
+    ):
+        res_probe = runner.invoke(app, ["scan", "10.10.10.10", "--offline", "--json"])
+        assert res_probe.exit_code == 0, res_probe.output
+        assert fp_mock.await_count == 1
+        assert seen_targets_in_agg[-1][0].raw_product == "Gitea"
+        assert seen_targets_in_agg[-1][0].raw_version == "1.21.0"
+
+        fp_mock.reset_mock()
+        res_no_probe = runner.invoke(app, ["scan", "10.10.10.10", "--no-http-probe", "--offline", "--json"])
+        assert res_no_probe.exit_code == 0, res_no_probe.output
+        fp_mock.assert_not_awaited()
+        # Passive NSE still ran
+        assert seen_targets_in_agg[-1][0].raw_product == "Gitea"
+        assert seen_targets_in_agg[-1][0].raw_version == ""
+
+        fp_mock.reset_mock()
+        res_parse = runner.invoke(app, ["parse", "-", "--offline", "--json"], input=xml_http)
+        assert res_parse.exit_code == 0, res_parse.output
+        fp_mock.assert_not_awaited()
+        assert seen_targets_in_agg[-1][0].raw_product == "Gitea"
+        assert seen_targets_in_agg[-1][0].raw_version == ""

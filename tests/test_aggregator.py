@@ -8,6 +8,7 @@ from cve_search.models import (
     ExploitRef,
     PoCRepo,
     ScanOptions,
+    ScriptOutput,
     ServiceTarget,
     VersionRange,
     VulnCandidate,
@@ -448,7 +449,7 @@ async def test_analyze_targets_parallel_bounded_and_preserves_order(test_config:
             state="open",
             service_name="http",
             raw_product="nginx",
-            raw_version="1.24.0",
+            raw_version=f"1.24.{i}",
         )
         for i in range(6)
     ]
@@ -563,3 +564,185 @@ async def test_shared_http_client_injected_and_closed_via_context_manager(
         assert agg.vulners._http_client is shared
 
     assert shared.is_closed is True
+
+
+async def test_analyze_targets_deduplicates_identical_service_profiles(
+    test_config: AppConfig,
+) -> None:
+    rpc_ports = [135, 49664, 49665, 49666, 49667, 49668, 49669, 49670, 49671]
+    http_ports = [(5985, "http", "WinRM"), (5986, "wsman", "HTTPS API"), (47001, "winrm", "WinRM Alt")]
+
+    targets: list[ServiceTarget] = [
+        ServiceTarget(
+            host="10.0.0.1",
+            port=p,
+            protocol="tcp",
+            state="open",
+            service_name="msrpc",
+            raw_product="ExampleRPC",
+            raw_version="",
+        )
+        for p in rpc_ports
+    ]
+    for port, svc_name, title in http_ports:
+        targets.append(
+            ServiceTarget(
+                host="10.0.0.1",
+                port=port,
+                protocol="tcp",
+                state="open",
+                service_name=svc_name,
+                raw_product="ExampleHTTPAPI",
+                raw_version="2.0",
+                script_outputs=[ScriptOutput(script_id="http-title", output=title)],
+            )
+        )
+
+    def _nvd_side_effect(target: ServiceTarget, offline: bool = False) -> SourceResult:
+        if target.raw_product == "ExampleHTTPAPI":
+            return SourceResult(
+                candidates=[
+                    VulnCandidate(
+                        vuln_id="CVE-2099-0001",
+                        description="Remote code execution in ExampleHTTPAPI 2.0.",
+                        cvss_score=9.1,
+                        sources={"nvd"},
+                        version_ranges=[
+                            VersionRange(
+                                exact_versions=["2.0"],
+                                vendor=target.canonical_vendor or None,
+                                product=target.canonical_product or None,
+                            )
+                        ],
+                    )
+                ],
+                warnings=["ExampleHTTPAPI notice"],
+            )
+        return SourceResult(
+            candidates=[
+                VulnCandidate(
+                    vuln_id="CVE-2099-0002",
+                    description="Unverified issue in ExampleRPC.",
+                    cvss_score=5.0,
+                    sources={"nvd"},
+                )
+            ],
+            warnings=["ExampleRPC notice"],
+        )
+
+    nvd_mock = AsyncMock()
+    nvd_mock.search_service = AsyncMock(side_effect=_nvd_side_effect)
+    circl_mock = AsyncMock()
+    circl_mock.search_service = AsyncMock(return_value=SourceResult())
+    vulners_mock = AsyncMock()
+    vulners_mock.search_service = AsyncMock(return_value=SourceResult())
+    kev_mock = AsyncMock()
+    kev_mock.get_kev_map = AsyncMock(return_value=({}, []))
+    edb_mock = AsyncMock()
+    edb_mock.search_service = AsyncMock(return_value=SourceResult())
+    edb_mock.search_by_cve = AsyncMock(return_value=([], []))
+    gh_mock = AsyncMock()
+    gh_mock.token = None
+    gh_mock.search_poc = AsyncMock(
+        return_value=(
+            [PoCRepo(full_name="example/poc", url="https://example.invalid/poc", stars=5)],
+            None,
+        )
+    )
+
+    async with CveAggregator(
+        config=test_config,
+        searchsploit=edb_mock,
+        nvd=nvd_mock,
+        circl=circl_mock,
+        kev=kev_mock,
+        github_poc=gh_mock,
+        vulners=vulners_mock,
+    ) as agg:
+        reports = await agg.analyze_targets(targets, ScanOptions(offline=False, github_top=1))
+
+    assert len(reports) == 12
+    assert [r.target.port for r in reports] == [*rpc_ports, 5985, 5986, 47001]
+    assert nvd_mock.search_service.await_count == 2
+    assert circl_mock.search_service.await_count == 2
+    assert edb_mock.search_service.await_count == 2
+    assert gh_mock.search_poc.await_count == 2
+    kev_mock.get_kev_map.assert_awaited_once()
+
+    # Every cloned target keeps its own port, service_name, script_outputs, and normalized fields
+    for r, orig in zip(reports, targets):
+        assert r.target is orig
+        assert r.target.canonical_product == orig.canonical_product
+    assert reports[9].target.service_name == "http"
+    assert reports[10].target.service_name == "wsman"
+    assert reports[11].target.service_name == "winrm"
+    assert reports[9].target.script_outputs[0].output == "WinRM"
+    assert reports[10].target.script_outputs[0].output == "HTTPS API"
+    assert reports[11].target.script_outputs[0].output == "WinRM Alt"
+
+    # Mutating findings or warnings on one report must not leak into clones
+    reports[0].findings[0].candidate.vuln_id = "MUTATED"
+    reports[0].warnings.append("MUTATED_WARN")
+    assert reports[1].findings[0].candidate.vuln_id == "CVE-2099-0002"
+    assert "MUTATED_WARN" not in reports[1].warnings
+
+
+async def test_aggregator_skips_generic_unversioned_runtime_but_keeps_manual_lookup(
+    test_config: AppConfig,
+) -> None:
+    nvd_mock = AsyncMock()
+    nvd_mock.search_service = AsyncMock(return_value=SourceResult())
+    circl_mock = AsyncMock()
+    circl_mock.search_service = AsyncMock(return_value=SourceResult())
+    vulners_mock = AsyncMock()
+    vulners_mock.search_service = AsyncMock(return_value=SourceResult())
+    kev_mock = AsyncMock()
+    kev_mock.get_kev_map = AsyncMock(return_value=({}, []))
+    edb_mock = AsyncMock()
+    edb_mock.search_service = AsyncMock(return_value=SourceResult())
+    edb_mock.search_by_cve = AsyncMock(return_value=([], []))
+    gh_mock = AsyncMock()
+    gh_mock.token = None
+
+    agg = CveAggregator(
+        config=test_config,
+        searchsploit=edb_mock,
+        nvd=nvd_mock,
+        circl=circl_mock,
+        kev=kev_mock,
+        github_poc=gh_mock,
+        vulners=vulners_mock,
+    )
+
+    scan_target = ServiceTarget(
+        host="10.10.10.10",
+        port=3000,
+        protocol="tcp",
+        state="open",
+        service_name="http",
+        raw_product="Golang net/http server",
+        raw_version="",
+    )
+    scan_rep = await agg.analyze_target(scan_target, ScanOptions())
+    assert scan_rep.findings == []
+    assert scan_rep.total_candidates_evaluated == 0
+    assert "Generyczny runtime HTTP" in scan_rep.filtered_out_reason
+    nvd_mock.search_service.assert_not_awaited()
+    circl_mock.search_service.assert_not_awaited()
+    vulners_mock.search_service.assert_not_awaited()
+    edb_mock.search_service.assert_not_awaited()
+
+    manual_target = ServiceTarget(
+        host="manual",
+        port=0,
+        protocol="unknown",
+        state="manual",
+        service_name="",
+        raw_product="Golang net/http server",
+        raw_version="",
+    )
+    await agg.analyze_target(manual_target, ScanOptions(offline=True))
+    nvd_mock.search_service.assert_awaited_once()
+    circl_mock.search_service.assert_awaited_once()
+    vulners_mock.search_service.assert_awaited_once()
+    edb_mock.search_service.assert_awaited_once()

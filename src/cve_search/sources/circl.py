@@ -15,6 +15,7 @@ from cve_search.config import (
 )
 from cve_search.models import ServiceTarget, VersionMatchStatus, VersionRange, VulnCandidate
 from cve_search.sources.base import (
+    AsyncSingleFlight,
     SourceResult,
     candidate_to_dict,
     dict_to_candidate,
@@ -221,6 +222,12 @@ class CirclClient:
         self.cache = cache
         self.no_cache = no_cache
         self._http_client = http_client
+        self._singleflight = AsyncSingleFlight()
+
+    async def _fetch_url_json(self, url: str) -> tuple[dict[str, Any] | None, list[str]]:
+        local_warnings: list[str] = []
+        payload = await self._get_json(url, local_warnings)
+        return payload, local_warnings
 
     async def _get_json(self, url: str, warnings: list[str]) -> dict[str, Any] | None:
         client = self._http_client
@@ -283,7 +290,12 @@ class CirclClient:
                 vendor=quote(vendor, safe=""),
                 product=quote(product, safe=""),
             )
-            payload = await self._get_json(url, warnings)
+            payload, url_warnings = await self._singleflight.do(
+                ("search_url", url),
+                lambda u=url: self._fetch_url_json(u),
+                clone=lambda r: (r[0], list(r[1])),
+            )
+            warnings.extend(url_warnings)
             if not payload:
                 continue
             parsed = _parse_circl_search_payload(payload)
@@ -319,39 +331,45 @@ class CirclClient:
         if offline:
             return None, warnings
 
-        encoded_cve = quote(canonical, safe="")
-        payload = await self._get_json(CIRCL_CVE_URL.format(cve_id=encoded_cve), warnings)
-        if not payload:
-            payload = await self._get_json(
-                CIRCL_FALLBACK_CVE_URL.format(cve_id=encoded_cve),
-                warnings,
-            )
-        if not payload:
-            return None, list(dict.fromkeys(warnings))
+        async def _fetch() -> tuple[VulnCandidate | None, list[str]]:
+            local_warnings: list[str] = []
+            encoded_cve = quote(canonical, safe="")
+            payload = await self._get_json(CIRCL_CVE_URL.format(cve_id=encoded_cve), local_warnings)
+            if not payload:
+                payload = await self._get_json(
+                    CIRCL_FALLBACK_CVE_URL.format(cve_id=encoded_cve),
+                    local_warnings,
+                )
+            if not payload:
+                return None, list(dict.fromkeys(local_warnings))
 
-        candidate: VulnCandidate | None = None
-        if "cveMetadata" in payload:
-            candidate = parse_cve5_item(payload, source_name="circl")
-        elif "descriptions" in payload:
-            candidate = parse_nvd_cve_item(payload, source_name="circl")
-        elif "id" in payload:
-            cvss_val = payload.get("cvss")
-            cvss_score: float | None = None
-            if cvss_val is not None:
-                try:
-                    cvss_score = float(cvss_val)
-                except (TypeError, ValueError):
-                    cvss_score = None
-            candidate = VulnCandidate(
-                vuln_id=str(payload["id"]).upper(),
-                description=str(payload.get("summary") or ""),
-                cvss_score=cvss_score,
-                published=str(payload.get("Published") or ""),
-                sources={"circl"},
-                references=[str(u) for u in (payload.get("references") or []) if u],
-            )
+            candidate: VulnCandidate | None = None
+            if "cveMetadata" in payload:
+                candidate = parse_cve5_item(payload, source_name="circl")
+            elif "descriptions" in payload:
+                candidate = parse_nvd_cve_item(payload, source_name="circl")
+            elif "id" in payload:
+                cvss_val = payload.get("cvss")
+                cvss_score: float | None = None
+                if cvss_val is not None:
+                    try:
+                        cvss_score = float(cvss_val)
+                    except (TypeError, ValueError):
+                        cvss_score = None
+                candidate = VulnCandidate(
+                    vuln_id=str(payload["id"]).upper(),
+                    description=str(payload.get("summary") or ""),
+                    cvss_score=cvss_score,
+                    published=str(payload.get("Published") or ""),
+                    sources={"circl"},
+                    references=[str(u) for u in (payload.get("references") or []) if u],
+                )
 
-        if candidate is not None and self.cache is not None and not self.no_cache:
-            self.cache.set("circl_cve", canonical, candidate_to_dict(candidate))
+            if candidate is not None and self.cache is not None and not self.no_cache:
+                self.cache.set("circl_cve", canonical, candidate_to_dict(candidate))
 
+            return candidate, list(dict.fromkeys(local_warnings))
+
+        candidate, fetch_warnings = await self._singleflight.do(("cve", canonical), _fetch)
+        warnings.extend(fetch_warnings)
         return candidate, list(dict.fromkeys(warnings))

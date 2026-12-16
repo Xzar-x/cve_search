@@ -112,6 +112,7 @@ def parse_nmap_xml(xml_content: str) -> list[ServiceTarget]:
             raw_version = ""
             extrainfo = ""
             ostype = ""
+            tunnel = ""
             raw_cpes: list[str] = []
 
             if service_el is not None:
@@ -120,6 +121,7 @@ def parse_nmap_xml(xml_content: str) -> list[ServiceTarget]:
                 raw_version = _strip_ansi(service_el.get("version") or "").strip()
                 extrainfo = _strip_ansi(service_el.get("extrainfo") or "").strip()
                 ostype = _strip_ansi(service_el.get("ostype") or "").strip()
+                tunnel = _strip_ansi(service_el.get("tunnel") or "").strip().lower()
                 for cpe_el in service_el.findall("cpe"):
                     if cpe_el.text:
                         cleaned_cpe = _strip_ansi(cpe_el.text).strip()
@@ -153,6 +155,7 @@ def parse_nmap_xml(xml_content: str) -> list[ServiceTarget]:
                     raw_version=raw_version,
                     extrainfo=extrainfo,
                     ostype=ostype,
+                    tunnel=tunnel,
                     raw_cpes=raw_cpes,
                     script_outputs=script_outputs,
                 )

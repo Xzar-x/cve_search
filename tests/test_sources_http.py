@@ -1,5 +1,6 @@
 """Tests for HTTP data sources (NVD, CIRCL, CISA KEV, GitHub PoC, Vulners) using respx."""
 
+import asyncio
 from unittest.mock import patch
 
 import httpx
@@ -769,3 +770,202 @@ async def test_injected_http_client_never_closed_and_corrupted_cache_miss(tmp_ca
         await VulnersClient(api_key="k", cache=tmp_cache, http_client=shared_client).search_service(target)
 
         assert not shared_client.is_closed
+
+
+@respx.mock
+async def test_github_poc_singleflight_and_unauth_rate_limit_blocks_concurrent_cve() -> None:
+    async def _slow_github(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.02)
+        return httpx.Response(
+            200,
+            headers={"X-RateLimit-Remaining": "0"},
+            json={
+                "items": [
+                    {
+                        "full_name": "example/cve-2099-0001-poc",
+                        "html_url": "https://example.invalid/example/cve-2099-0001-poc",
+                        "stargazers_count": 42,
+                        "description": "Synthetic PoC for CVE-2099-0001",
+                        "topics": ["cve-2099-0001"],
+                    }
+                ]
+            },
+        )
+
+    route = respx.get(GITHUB_SEARCH_URL).mock(side_effect=_slow_github)
+    client = GithubPocClient(no_cache=True)
+
+    results = await asyncio.gather(
+        *(client.search_poc("CVE-2099-0001") for _ in range(5)),
+        client.search_poc("CVE-2099-0002"),
+    )
+
+    assert route.call_count == 1
+    same_cve_results = results[:5]
+    other_cve_result = results[5]
+
+    for repos, warn in same_cve_results:
+        assert len(repos) == 1
+        assert repos[0].full_name == "example/cve-2099-0001-poc"
+        assert warn is not None and "X-RateLimit-Remaining: 0" in warn
+
+    assert same_cve_results[0][0][0] is not same_cve_results[1][0][0]
+    assert other_cve_result == ([], None)
+
+
+@respx.mock
+async def test_nvd_and_circl_fetch_cve_singleflight_coalescing() -> None:
+    async def _slow_nvd(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.02)
+        return httpx.Response(
+            200,
+            json={
+                "totalResults": 1,
+                "resultsPerPage": 1,
+                "vulnerabilities": [
+                    {
+                        "cve": {
+                            "id": "CVE-2099-0001",
+                            "descriptions": [{"lang": "en", "value": "Synthetic NVD vuln"}],
+                        }
+                    }
+                ],
+            },
+        )
+
+    async def _slow_circl(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.02)
+        return httpx.Response(
+            200,
+            json={
+                "cveMetadata": {"cveId": "CVE-2099-0001"},
+                "containers": {
+                    "cna": {"descriptions": [{"lang": "en", "value": "Synthetic CIRCL vuln"}]}
+                },
+            },
+        )
+
+    nvd_route = respx.get(NVD_API_URL).mock(side_effect=_slow_nvd)
+    circl_route = respx.get(CIRCL_CVE_URL.format(cve_id="CVE-2099-0001")).mock(
+        side_effect=_slow_circl
+    )
+
+    nvd_client = NvdClient(no_cache=True, retry_delays=(0.0,))
+    circl_client = CirclClient(no_cache=True)
+
+    nvd_results = await asyncio.gather(*(nvd_client.fetch_cve("CVE-2099-0001") for _ in range(4)))
+    circl_results = await asyncio.gather(
+        *(circl_client.fetch_cve("CVE-2099-0001") for _ in range(4))
+    )
+
+    assert nvd_route.call_count == 1
+    assert circl_route.call_count == 1
+    assert nvd_results[0][0] is not None and nvd_results[1][0] is not None
+    assert nvd_results[0][0] is not nvd_results[1][0]
+    assert circl_results[0][0] is not None and circl_results[1][0] is not None
+    assert circl_results[0][0] is not circl_results[1][0]
+
+
+@respx.mock
+async def test_circl_search_service_singleflight_across_different_versions(
+    tmp_cache: SqliteCache,
+) -> None:
+    circl_payload = {
+        "results": {
+            "cvelistv5": [
+                [
+                    "CVE-2099-0001",
+                    {
+                        "cveMetadata": {"cveId": "CVE-2099-0001"},
+                        "containers": {
+                            "cna": {
+                                "descriptions": [{"lang": "en", "value": "Only affects 2.4.1"}],
+                                "affected": [
+                                    {
+                                        "vendor": "example",
+                                        "product": "examplehttp",
+                                        "versions": [
+                                            {
+                                                "version": "2.4.1",
+                                                "lessThan": "2.4.2",
+                                                "status": "affected",
+                                            }
+                                        ],
+                                    }
+                                ],
+                            }
+                        },
+                    },
+                ],
+                [
+                    "CVE-2099-0002",
+                    {
+                        "cveMetadata": {"cveId": "CVE-2099-0002"},
+                        "containers": {
+                            "cna": {
+                                "descriptions": [{"lang": "en", "value": "Affects 2.4.x"}],
+                                "affected": [
+                                    {
+                                        "vendor": "example",
+                                        "product": "examplehttp",
+                                        "versions": [
+                                            {
+                                                "version": "2.4.0",
+                                                "lessThan": "2.4.5",
+                                                "status": "affected",
+                                            }
+                                        ],
+                                    }
+                                ],
+                            }
+                        },
+                    },
+                ],
+            ]
+        }
+    }
+
+    async def _slow_search(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.02)
+        return httpx.Response(200, json=circl_payload)
+
+    route = respx.get(CIRCL_SEARCH_URL.format(vendor="example", product="examplehttp")).mock(
+        side_effect=_slow_search
+    )
+
+    t1 = ServiceTarget(
+        host="10.0.0.1",
+        port=80,
+        protocol="tcp",
+        state="open",
+        service_name="http",
+        raw_product="ExampleHTTP",
+        raw_version="2.4.1",
+        canonical_vendor="example",
+        canonical_product="examplehttp",
+        vendor_aliases=[("example", "examplehttp")],
+        clean_version="2.4.1",
+    )
+    t2 = ServiceTarget(
+        host="10.0.0.1",
+        port=8080,
+        protocol="tcp",
+        state="open",
+        service_name="http",
+        raw_product="ExampleHTTP",
+        raw_version="2.4.2",
+        canonical_vendor="example",
+        canonical_product="examplehttp",
+        vendor_aliases=[("example", "examplehttp")],
+        clean_version="2.4.2",
+    )
+
+    client = CirclClient(cache=tmp_cache)
+    res1, res2 = await asyncio.gather(
+        client.search_service(t1, offline=False),
+        client.search_service(t2, offline=False),
+    )
+
+    assert route.call_count == 1
+    assert {c.vuln_id for c in res1.candidates} == {"CVE-2099-0001", "CVE-2099-0002"}
+    assert {c.vuln_id for c in res2.candidates} == {"CVE-2099-0002"}

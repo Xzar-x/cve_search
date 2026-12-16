@@ -199,3 +199,26 @@ def test_parse_nmap_xml_keeps_unknown_port_with_nse_script() -> None:
     assert targets[0].service_name == "unknown"
     assert targets[0].script_outputs[0].script_id == "banner"
     assert targets[0].script_outputs[0].output == "Custom CTF Service v1"
+
+
+def test_parse_nmap_xml_extracts_tunnel_attribute() -> None:
+    xml = """<nmaprun>
+      <host>
+        <status state="up"/>
+        <address addr="10.10.10.10" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="8443">
+            <state state="open"/>
+            <service name="http" product="nginx" version="1.24.0" tunnel="\x1b[31mSSL\x1b[0m"/>
+          </port>
+          <port protocol="tcp" portid="80">
+            <state state="open"/>
+            <service name="http" product="nginx" version="1.24.0"/>
+          </port>
+        </ports>
+      </host>
+    </nmaprun>"""
+    targets = parse_nmap_xml(xml)
+    assert len(targets) == 2
+    assert targets[0].port == 80 and targets[0].tunnel == ""
+    assert targets[1].port == 8443 and targets[1].tunnel == "ssl"

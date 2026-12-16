@@ -324,3 +324,44 @@ async def test_searchsploit_timeout_and_corrupted_cache(tmp_cache: SqliteCache) 
 
     assert exploits == []
     assert any("limit czasu" in w for w in warnings)
+
+
+async def test_searchsploit_search_by_cve_singleflight_coalescing() -> None:
+    payload = {
+        "RESULTS_EXPLOIT": [
+            {
+                "Title": "ExampleHTTPAPI 2.0 - Remote Code Execution",
+                "EDB-ID": "90001",
+                "Type": "webapps",
+                "Platform": "multiple",
+                "Verified": "1",
+                "Codes": "CVE-2099-0001",
+                "Path": "/tmp/synthetic/90001.py",
+            }
+        ]
+    }
+
+    async def _slow_exec(*args: str, **kwargs: object) -> AsyncMock:
+        await asyncio.sleep(0.02)
+        proc = AsyncMock()
+        proc.returncode = 0
+        proc.communicate = AsyncMock(
+            return_value=(json.dumps(payload).encode("utf-8"), b"")
+        )
+        return proc
+
+    client = SearchSploitClient(no_cache=True)
+    with (
+        patch("shutil.which", return_value="/usr/bin/searchsploit"),
+        patch("asyncio.create_subprocess_exec", side_effect=_slow_exec) as exec_mock,
+    ):
+        results = await asyncio.gather(*(client.search_by_cve("CVE-2099-0001") for _ in range(4)))
+
+    assert exec_mock.call_count == 1
+    for exploits, warns in results:
+        assert warns == []
+        assert len(exploits) == 1
+        assert exploits[0].exploit_id == "90001"
+    assert results[0][0][0] is not results[1][0][0]
+    results[0][0][0].verified = False
+    assert results[1][0][0].verified is True

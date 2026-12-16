@@ -62,6 +62,7 @@ class ServiceTarget:
     raw_version: str
     extrainfo: str = ""
     ostype: str = ""
+    tunnel: str = ""
     raw_cpes: list[str] = field(default_factory=list)
     script_outputs: list[ScriptOutput] = field(default_factory=list)
     canonical_vendor: str = ""
@@ -177,3 +178,4 @@ class ScanOptions:
     output_format: OutputFormat = OutputFormat.TEXT
     github_top: int = 3
     searchsploit_cve_top: int = 8
+    http_probe: bool = True

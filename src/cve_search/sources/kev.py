@@ -6,6 +6,7 @@ import httpx
 
 from cve_search.cache import SqliteCache
 from cve_search.config import CISA_KEV_URL, DEFAULT_HTTP_TIMEOUT, KEV_CACHE_TTL_SECONDS
+from cve_search.sources.base import AsyncSingleFlight
 
 
 class CisaKevClient:
@@ -22,6 +23,7 @@ class CisaKevClient:
         self.cache = cache
         self.no_cache = no_cache
         self._http_client = http_client
+        self._singleflight = AsyncSingleFlight()
 
     async def get_kev_map(
         self,
@@ -42,49 +44,55 @@ class CisaKevClient:
         if offline:
             return {}, warnings
 
-        client = self._http_client
-        own_client = client is None
-        if own_client:
-            client = httpx.AsyncClient(timeout=self.timeout)
-
-        try:
-            try:
-                resp = await client.get(CISA_KEV_URL, headers={"Accept": "application/json"})
-            except httpx.HTTPError as exc:
-                warnings.append(f"CISA KEV błąd sieciowy: {exc}")
-                return {}, warnings
-
-            if resp.status_code != 200:
-                warnings.append(f"CISA KEV zwrócił HTTP {resp.status_code}.")
-                return {}, warnings
+        async def _fetch() -> tuple[dict[str, dict[str, Any]], list[str]]:
+            local_warnings: list[str] = []
+            client = self._http_client
+            own_client = client is None
+            if own_client:
+                client = httpx.AsyncClient(timeout=self.timeout)
 
             try:
-                payload = resp.json()
-            except ValueError:
-                warnings.append("CISA KEV zwrócił niepoprawny JSON.")
-                return {}, warnings
-        finally:
-            if own_client and client is not None:
-                await client.aclose()
+                try:
+                    resp = await client.get(CISA_KEV_URL, headers={"Accept": "application/json"})
+                except httpx.HTTPError as exc:
+                    local_warnings.append(f"CISA KEV błąd sieciowy: {exc}")
+                    return {}, local_warnings
 
-        if not isinstance(payload, dict):
-            warnings.append("CISA KEV zwrócił nieoczekiwany format JSON.")
-            return {}, warnings
+                if resp.status_code != 200:
+                    local_warnings.append(f"CISA KEV zwrócił HTTP {resp.status_code}.")
+                    return {}, local_warnings
 
-        kev_map: dict[str, dict[str, Any]] = {}
-        for item in payload.get("vulnerabilities") or []:
-            if not isinstance(item, dict):
-                continue
-            cve_id = str(item.get("cveID") or "").strip().upper()
-            if not cve_id:
-                continue
-            kev_map[cve_id] = {
-                "name": str(item.get("vulnerabilityName") or ""),
-                "ransomware": str(item.get("knownRansomwareCampaignUse") or "").lower() == "known",
-                "dateAdded": str(item.get("dateAdded") or ""),
-            }
+                try:
+                    payload = resp.json()
+                except ValueError:
+                    local_warnings.append("CISA KEV zwrócił niepoprawny JSON.")
+                    return {}, local_warnings
+            finally:
+                if own_client and client is not None:
+                    await client.aclose()
 
-        if self.cache is not None and not self.no_cache:
-            self.cache.set("cisa_kev", "catalog", kev_map, ttl_seconds=KEV_CACHE_TTL_SECONDS)
+            if not isinstance(payload, dict):
+                local_warnings.append("CISA KEV zwrócił nieoczekiwany format JSON.")
+                return {}, local_warnings
 
+            kev_map: dict[str, dict[str, Any]] = {}
+            for item in payload.get("vulnerabilities") or []:
+                if not isinstance(item, dict):
+                    continue
+                cve_id = str(item.get("cveID") or "").strip().upper()
+                if not cve_id:
+                    continue
+                kev_map[cve_id] = {
+                    "name": str(item.get("vulnerabilityName") or ""),
+                    "ransomware": str(item.get("knownRansomwareCampaignUse") or "").lower() == "known",
+                    "dateAdded": str(item.get("dateAdded") or ""),
+                }
+
+            if self.cache is not None and not self.no_cache:
+                self.cache.set("cisa_kev", "catalog", kev_map, ttl_seconds=KEV_CACHE_TTL_SECONDS)
+
+            return kev_map, local_warnings
+
+        kev_map, fetch_warnings = await self._singleflight.do("catalog", _fetch)
+        warnings.extend(fetch_warnings)
         return kev_map, warnings

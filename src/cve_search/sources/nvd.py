@@ -11,6 +11,7 @@ from cve_search.cache import SqliteCache
 from cve_search.config import DEFAULT_HTTP_TIMEOUT, NVD_API_URL
 from cve_search.models import ServiceTarget, VulnCandidate
 from cve_search.sources.base import (
+    AsyncSingleFlight,
     SourceResult,
     candidate_to_dict,
     dict_to_candidate,
@@ -64,6 +65,7 @@ class NvdClient:
         self.retry_delays = retry_delays
         max_req = 40 if api_key else 4
         self._limiter = _SlidingWindowRateLimiter(max_requests=max_req, window_seconds=30.0)
+        self._singleflight = AsyncSingleFlight()
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -148,60 +150,66 @@ class NvdClient:
         if offline:
             return []
 
-        page_size = int(params.get("resultsPerPage") or NVD_RESULTS_PER_PAGE)
-        start_index = 0
-        candidates: list[VulnCandidate] = []
-        any_success = False
-        completed = True
+        async def _fetch() -> tuple[list[VulnCandidate], list[str]]:
+            local_warnings: list[str] = []
+            page_size = int(params.get("resultsPerPage") or NVD_RESULTS_PER_PAGE)
+            start_index = 0
+            candidates: list[VulnCandidate] = []
+            any_success = False
+            completed = True
 
-        for page in range(NVD_MAX_PAGES):
-            page_params = dict(params)
-            if start_index > 0:
-                page_params["startIndex"] = start_index
+            for page in range(NVD_MAX_PAGES):
+                page_params = dict(params)
+                if start_index > 0:
+                    page_params["startIndex"] = start_index
 
-            payload = await self._request_json(page_params, warnings)
-            if not payload:
-                if page > 0:
-                    completed = False
-                break
-            any_success = True
+                payload = await self._request_json(page_params, local_warnings)
+                if not payload:
+                    if page > 0:
+                        completed = False
+                    break
+                any_success = True
 
-            vulns = payload.get("vulnerabilities") or []
-            if not isinstance(vulns, list):
-                break
-            for entry in vulns:
-                if not isinstance(entry, dict):
-                    continue
-                cve_obj = entry.get("cve")
-                parsed = parse_nvd_cve_item(cve_obj, source_name="nvd")
-                if parsed is not None:
-                    candidates.append(parsed)
+                vulns = payload.get("vulnerabilities") or []
+                if not isinstance(vulns, list):
+                    break
+                for entry in vulns:
+                    if not isinstance(entry, dict):
+                        continue
+                    cve_obj = entry.get("cve")
+                    parsed = parse_nvd_cve_item(cve_obj, source_name="nvd")
+                    if parsed is not None:
+                        candidates.append(parsed)
 
-            if "cveId" in params:
-                break
+                if "cveId" in params:
+                    break
 
-            try:
-                total_results = int(payload.get("totalResults") or 0)
-            except (TypeError, ValueError):
-                total_results = 0
+                try:
+                    total_results = int(payload.get("totalResults") or 0)
+                except (TypeError, ValueError):
+                    total_results = 0
 
-            try:
-                returned_per_page = int(payload.get("resultsPerPage") or 0)
-            except (TypeError, ValueError):
-                returned_per_page = 0
+                try:
+                    returned_per_page = int(payload.get("resultsPerPage") or 0)
+                except (TypeError, ValueError):
+                    returned_per_page = 0
 
-            step = returned_per_page if returned_per_page > 0 else (len(vulns) or page_size)
-            start_index += step
+                step = returned_per_page if returned_per_page > 0 else (len(vulns) or page_size)
+                start_index += step
 
-            if not vulns or total_results <= start_index:
-                break
+                if not vulns or total_results <= start_index:
+                    break
 
-        if not any_success:
-            return []
+            if not any_success:
+                return [], local_warnings
 
-        if completed and self.cache is not None and not self.no_cache:
-            self.cache.set(namespace, cache_key, [candidate_to_dict(c) for c in candidates])
+            if completed and self.cache is not None and not self.no_cache:
+                self.cache.set(namespace, cache_key, [candidate_to_dict(c) for c in candidates])
 
+            return candidates, local_warnings
+
+        candidates, flight_warnings = await self._singleflight.do((namespace, cache_key), _fetch)
+        warnings.extend(flight_warnings)
         return candidates
 
     async def search_service(

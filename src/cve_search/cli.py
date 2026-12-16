@@ -19,6 +19,11 @@ from cve_search.nmap_parser import NmapParseError, parse_nmap_xml
 from cve_search.nmap_runner import NmapExecutionError, run_nmap_scan
 from cve_search.normalizer import is_cve_id, parse_lookup_query
 from cve_search.renderer import render_json, render_text
+from cve_search.web_fingerprint import (
+    enrich_targets_from_scripts,
+    fingerprint_http_targets,
+    is_http_candidate,
+)
 
 app = typer.Typer(
     name="cve-search",
@@ -50,6 +55,7 @@ def _build_scan_options(
     verbose: int = 0,
     json_output: bool = False,
     github_top: int = 3,
+    http_probe: bool = True,
 ) -> ScanOptions:
     return ScanOptions(
         top_n=top_n,
@@ -61,6 +67,7 @@ def _build_scan_options(
         verbose=verbose,
         output_format=OutputFormat.JSON if json_output else OutputFormat.TEXT,
         github_top=github_top,
+        http_probe=http_probe,
     )
 
 
@@ -148,6 +155,11 @@ def scan_cmd(
     verbose: _Verbosity = 0,
     json_output: bool = typer.Option(False, "--json", help="Czysty wynik JSON na stdout"),
     github_top: int = typer.Option(3, "--github-top", min=0, help="Maks. kandydatów na port sprawdzanych na GitHubie"),
+    http_probe: bool = typer.Option(
+        True,
+        "--http-probe/--no-http-probe",
+        help="Lekkie rozpoznawanie aplikacji HTTP/HTTPS (GET /)",
+    ),
 ) -> None:
     """Uruchom skan Nmap (domyślnie -sV -Pn -p- --min-rate 1500 -T4) i wyszukaj najlepsze podatności CTF."""
     err_console = Console(stderr=True)
@@ -161,6 +173,7 @@ def scan_cmd(
         verbose=verbose,
         json_output=json_output,
         github_top=github_top,
+        http_probe=http_probe,
     )
 
     try:
@@ -179,6 +192,11 @@ def scan_cmd(
     except (NmapExecutionError, NmapParseError) as exc:
         err_console.print(f"[bold red]Błąd Nmap:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+
+    targets = enrich_targets_from_scripts(targets)
+    if options.http_probe and any(is_http_candidate(t) for t in targets):
+        with err_console.status("[cyan]Rozpoznawanie aplikacji HTTP...[/cyan]"):
+            targets = asyncio.run(fingerprint_http_targets(targets))
 
     _, _, aggregator = _build_runtime(options)
     with err_console.status(f"[cyan]Analiza {len(targets)} usług...[/cyan]"):
@@ -233,6 +251,8 @@ def parse_cmd(
     except NmapParseError as exc:
         err_console.print(f"[bold red]Błąd parsowania XML:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+
+    targets = enrich_targets_from_scripts(targets)
 
     _, _, aggregator = _build_runtime(options)
     with err_console.status(f"[cyan]Analiza {len(targets)} usług...[/cyan]"):

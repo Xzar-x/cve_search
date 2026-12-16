@@ -1,6 +1,7 @@
 """Two-phase vulnerability aggregator, deduplicator, and pipeline orchestrator."""
 
 import asyncio
+import copy
 import inspect
 from typing import Any
 
@@ -18,7 +19,7 @@ from cve_search.models import (
     VersionMatchStatus,
     VulnCandidate,
 )
-from cve_search.normalizer import normalize_service
+from cve_search.normalizer import is_generic_unversioned_runtime, normalize_service
 from cve_search.scorer import score_candidate
 from cve_search.sources.base import SourceResult
 from cve_search.sources.circl import CirclClient
@@ -157,6 +158,33 @@ def _merge_pocs(candidate: VulnCandidate, new_pocs: list[PoCRepo]) -> None:
         if poc.full_name not in existing:
             existing.add(poc.full_name)
             candidate.poc_repos.append(poc)
+
+
+def _target_analysis_key(target: ServiceTarget) -> tuple[Any, ...]:
+    """Return a hashable key identifying the normalized vulnerability search profile of a target."""
+    effective_raw_ver = "" if target.clean_version else target.raw_version.strip().lower()
+    return (
+        target.raw_product.strip().lower(),
+        target.canonical_vendor.lower(),
+        target.canonical_product.lower(),
+        tuple(target.vendor_aliases),
+        target.clean_version.lower(),
+        effective_raw_ver,
+        target.distro_backport,
+        tuple(c.to_cpe23() for c in target.cpe_candidates),
+        bool(target.raw_cpes),
+    )
+
+
+def _clone_port_report_for_target(template: PortReport, target: ServiceTarget) -> PortReport:
+    """Clone a PortReport with deep-copied findings and isolated warnings bound to `target`."""
+    return PortReport(
+        target=target,
+        findings=copy.deepcopy(template.findings),
+        total_candidates_evaluated=template.total_candidates_evaluated,
+        filtered_out_reason=template.filtered_out_reason,
+        warnings=list(template.warnings),
+    )
 
 
 class CveAggregator:
@@ -385,6 +413,14 @@ class CveAggregator:
                 filtered_out_reason="Brak konkretnego produktu/wersji z Nmap — pomiń lub użyj lookup",
             )
 
+        if is_generic_unversioned_runtime(target):
+            return PortReport(
+                target=target,
+                findings=[],
+                total_candidates_evaluated=0,
+                filtered_out_reason="Generyczny runtime HTTP bez rozpoznanej aplikacji i wersji — pominięto ogólne wyszukiwanie",
+            )
+
         warnings: list[str] = []
         edb_product = target.raw_product or target.canonical_product
 
@@ -487,14 +523,43 @@ class CveAggregator:
         """Analyze ServiceTargets concurrently (bounded by semaphore) sharing one KEV fetch."""
         if not targets:
             return []
+
+        for target in targets:
+            normalize_service(target)
+
         kev_map, kev_warnings = await self.kev.get_kev_map(offline=options.offline)
+
+        unique_representatives: dict[tuple[Any, ...], ServiceTarget] = {}
+        target_keys: list[tuple[Any, ...]] = []
+        for target in targets:
+            key = _target_analysis_key(target)
+            target_keys.append(key)
+            if key not in unique_representatives:
+                unique_representatives[key] = target
+
         sem = asyncio.Semaphore(4)
 
-        async def _run_one(target: ServiceTarget) -> PortReport:
+        async def _run_one(
+            key: tuple[Any, ...],
+            rep_target: ServiceTarget,
+        ) -> tuple[tuple[Any, ...], PortReport]:
             async with sem:
-                return await self.analyze_target(target, options, kev_map=kev_map)
+                report = await self.analyze_target(rep_target, options, kev_map=kev_map)
+                return key, report
 
-        reports = list(await asyncio.gather(*(_run_one(t) for t in targets)))
+        unique_results = await asyncio.gather(
+            *(_run_one(key, rep_target) for key, rep_target in unique_representatives.items())
+        )
+        template_by_key = dict(unique_results)
+
+        reports: list[PortReport] = []
+        for target, key in zip(targets, target_keys):
+            template = template_by_key[key]
+            if template.target is target:
+                reports.append(template)
+            else:
+                reports.append(_clone_port_report_for_target(template, target))
+
         if reports and kev_warnings:
             reports[0].warnings = list(dict.fromkeys([*kev_warnings, *reports[0].warnings]))
         return reports

@@ -6,6 +6,8 @@ from cve_search.models import ServiceTarget
 from cve_search.normalizer import (
     clean_version_string,
     is_cve_id,
+    is_generic_http_runtime,
+    is_generic_unversioned_runtime,
     normalize_service,
     parse_cpe,
     parse_lookup_query,
@@ -157,3 +159,81 @@ def test_normalize_detects_distro_backport(
     )
     normalize_service(target)
     assert target.distro_backport == expected_distro
+
+
+@pytest.mark.parametrize(
+    ("product", "expected_vendor", "expected_product"),
+    [
+        ("Gitea", "gitea", "gitea"),
+        ("Gogs", "gogs", "gogs"),
+        ("Joomla!", "joomla", "joomla\\!"),
+        ("SonarQube", "sonarsource", "sonarqube"),
+        ("Harbor", "linuxfoundation", "harbor"),
+        ("Keycloak", "redhat", "keycloak"),
+        ("Nextcloud", "nextcloud", "nextcloud_server"),
+        ("Metabase", "metabase", "metabase"),
+        ("Kibana", "elastic", "kibana"),
+        ("Ghost", "ghost", "ghost"),
+        ("Prometheus", "prometheus", "prometheus"),
+        ("Roundcube", "roundcube", "webmail"),
+        ("phpMyAdmin", "phpmyadmin", "phpmyadmin"),
+        ("MinIO", "minio", "minio"),
+    ],
+)
+def test_normalize_new_web_app_aliases(
+    product: str,
+    expected_vendor: str,
+    expected_product: str,
+) -> None:
+    target = normalize_service(
+        ServiceTarget(
+            host="10.10.10.10",
+            port=80,
+            protocol="tcp",
+            state="open",
+            service_name="http",
+            raw_product=product,
+            raw_version="1.2.3",
+        )
+    )
+    assert (target.canonical_vendor, target.canonical_product) == (expected_vendor, expected_product)
+    assert f"cpe:2.3:a:{expected_vendor}:{expected_product}:1.2.3:" in target.cpe_candidates[0].to_cpe23()
+
+
+def test_is_generic_http_runtime_and_unversioned_runtime() -> None:
+    assert is_generic_http_runtime("Golang net/http server")
+    assert is_generic_http_runtime("Werkzeug httpd")
+    assert is_generic_http_runtime("Node.js Express framework")
+    assert is_generic_http_runtime("Python SimpleHTTPServer")
+    assert not is_generic_http_runtime("nginx")
+    assert not is_generic_http_runtime("Gitea")
+
+    unversioned = normalize_service(
+        ServiceTarget(
+            host="10.10.10.10",
+            port=3000,
+            protocol="tcp",
+            state="open",
+            service_name="http",
+            raw_product="Golang net/http server",
+            raw_version="",
+        )
+    )
+    assert is_generic_unversioned_runtime(unversioned) is True
+
+    versioned = normalize_service(
+        ServiceTarget(
+            host="10.10.10.10",
+            port=3000,
+            protocol="tcp",
+            state="open",
+            service_name="http",
+            raw_product="Werkzeug httpd",
+            raw_version="2.0.1",
+        )
+    )
+    assert is_generic_unversioned_runtime(versioned) is False
+
+    manual_lookup = parse_lookup_query("Golang net/http server")
+    assert manual_lookup.state == "manual"
+    assert is_generic_unversioned_runtime(manual_lookup) is False
